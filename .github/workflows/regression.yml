@@ -1,0 +1,24 @@
+name: Regression checks
+on: pull_request
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem scripts -Recurse -File -Filter *.ps1)
+          if (!$files.Count) { throw 'No PowerShell files found' }
+          foreach ($file in $files) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
+            if ($errors.Count) { throw "Parser errors in $($file.Name) on lines $($errors.Extent.StartLineNumber)" }
+          }
+          Import-Module PSScriptAnalyzer -ErrorAction Stop
+          Invoke-ScriptAnalyzer -Path scripts -Recurse -Severity Error -EnableExit
