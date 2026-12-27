@@ -1,6 +1,9 @@
-#requires -RunAsAdministrator
-#requires -Version 5.1
 <#
+.SYNOPSIS
+Host-side secure-channel repair
+.EXAMPLE
+.\scripts\blue-ridge-host-domain-trust-repair.ps1 -WhatIf
+.DESCRIPTION
 Blue Ridge Host Domain Trust Repair
 
 Purpose:
@@ -32,6 +35,12 @@ Does not:
 - Change local administrator passwords
 #>
 
+#requires -RunAsAdministrator
+#requires -Version 5.1
+
+[CmdletBinding(SupportsShouldProcess)]
+param([switch]$NoReboot)
+if (!$PSCmdlet.ShouldProcess($env:COMPUTERNAME,'Run interactive host-domain-trust-repair workflow')) { return }
 $ErrorActionPreference = "Continue"
 
 $BRRoot = "C:\ProgramData\BlueRidge"
@@ -70,15 +79,19 @@ function Invoke-BRCommand {
     Write-BRLog "Starting: $Label"
 
     try {
+        $ErrorActionPreference = "Stop"
+        $global:LASTEXITCODE = 0
         & $Command 2>&1 | ForEach-Object {
             if ($_ -ne $null -and $_.ToString().Trim() -ne "") {
                 Write-BRLog "    $($_.ToString())"
             }
         }
 
+        if ($global:LASTEXITCODE) { throw "Command returned $global:LASTEXITCODE" }
         Write-BRLog "Completed: $Label"
     } catch {
         Write-BRLog "Failed: $Label : $($_.Exception.Message)"
+        throw
     }
 }
 
@@ -89,6 +102,7 @@ function Get-ComputerDomainInfo {
         return [PSCustomObject]@{
             ComputerName = $env:COMPUTERNAME
             PartOfDomain = $cs.PartOfDomain
+            DomainRole = $cs.DomainRole
             Domain = $cs.Domain
             Workgroup = $cs.Workgroup
             CurrentUser = $cs.UserName
@@ -153,6 +167,7 @@ Write-BRLog "=== Blue Ridge Host Domain Trust Repair started ==="
 
 $domainInfo = Get-ComputerDomainInfo
 Show-DomainInfo -DomainInfo $domainInfo
+if ($domainInfo.DomainRole -in 4,5) { throw 'Use member-host repair only on a domain member' }
 
 if (-not $domainInfo -or -not $domainInfo.PartOfDomain) {
     Write-BRLog "This computer does not appear to be domain joined. Exiting."
@@ -174,6 +189,12 @@ if ([string]::IsNullOrWhiteSpace($dcChoice)) {
     $dcChoice = $null
     Write-BRLog "No domain controller specified. Windows will auto-select a DC."
 } else {
+    $domain = [System.DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain()
+    if ($domain.Name -ne $domainInfo.Domain) { throw 'Computer domain mismatch' }
+    $verified = @($domain.DomainControllers | Where-Object { $_.Name -eq $dcChoice -or $_.Name.Split('.')[0] -eq $dcChoice })
+    if ($verified.Count -ne 1) { throw 'Cannot verify controller in computer domain' }
+    $dcChoice = $verified[0].Name
+    Resolve-DnsName -Name $dcChoice -ErrorAction Stop | Out-Null
     Write-BRLog "Domain controller specified: $dcChoice"
 }
 
@@ -181,6 +202,9 @@ Write-Host ""
 Write-Host "Testing current secure channel."
 Write-Host ""
 
+Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$($domainInfo.Domain)" -Type SRV -ErrorAction Stop | Out-Null
+w32tm /query /status | Out-Null
+if ($LASTEXITCODE) { throw 'Check time synchronization before attempting trust repair' }
 $beforeHealthy = Test-SecureChannelSafe -DomainController $dcChoice
 Write-BRLog "Secure channel healthy before repair: $beforeHealthy"
 
@@ -258,6 +282,7 @@ Write-BRLog "Testing secure channel after repair."
 $afterHealthy = Test-SecureChannelSafe -DomainController $dcChoice
 Write-BRLog "Secure channel healthy after repair: $afterHealthy"
 
+if (!$afterHealthy) { throw "Secure channel verification failed. Check DNS, time and domain connectivity." }
 Write-BRLog "Purging Kerberos tickets for current session."
 
 Invoke-BRCommand -Label "klist purge" -Command {
@@ -301,7 +326,7 @@ Write-Host "============================================================"
 
 if ($afterHealthy -eq $true) {
     Write-Host ""
-    $reboot = Read-Host "Trust appears healthy. Reboot now to finish cleanup? Type REBOOT to restart"
+    $reboot = if (!$NoReboot) { Read-Host "Trust appears healthy. Reboot now to finish cleanup? Type REBOOT to restart" }
 
     if ($reboot -eq "REBOOT") {
         Write-BRLog "Admin chose reboot after successful trust repair."

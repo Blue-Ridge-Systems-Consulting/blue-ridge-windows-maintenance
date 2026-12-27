@@ -1,3 +1,10 @@
+<#
+.SYNOPSIS
+Full read-only workstation health bundle
+.EXAMPLE
+.\scripts\diagnostics\blue-ridge-windows-health-report.ps1
+#>
+
 #requires -Version 5.1
 [CmdletBinding()]
 param(
@@ -50,7 +57,7 @@ $updateServices = Get-Service wuauserv,bits,cryptsvc -ErrorAction SilentlyContin
 $winRmService = Get-Service WinRM -ErrorAction SilentlyContinue
 $openSshService = Get-Service sshd -ErrorAction SilentlyContinue
 $remote = [pscustomobject]@{
-    RDPEnabled = ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -ErrorAction SilentlyContinue).fDenyTSConnections -eq 0)
+    RDPEnabled = Invoke-Safe { ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -ErrorAction SilentlyContinue).fDenyTSConnections -eq 0) }
     WinRM      = if ($winRmService) { $winRmService.Status } else { 'Not installed' }
     OpenSSH    = if ($openSshService) { $openSshService.Status } else { 'Not installed' }
 }
@@ -75,6 +82,14 @@ $report = [ordered]@{
     CriticalErrorEventCount = @($events).Count
 }
 
+$report['Priorities'] = @(
+    foreach ($disk in $disks) {
+        if ($null -ne $disk.FreePercent -and $disk.FreePercent -lt 10) { "High - low disk space on $($disk.DeviceID)" }
+    }
+    if ($pending.Pending) { 'Plan a restart after reviewing pending changes' }
+    if ($failedServices) { 'Review stopped automatic services and trigger settings' }
+    if ($events) { 'Review recent critical and error events' }
+)
 $jsonPath = Join-Path $outDir 'health-report.json'
 $textPath = Join-Path $outDir 'health-report.txt'
 $htmlPath = Join-Path $outDir 'health-report.html'

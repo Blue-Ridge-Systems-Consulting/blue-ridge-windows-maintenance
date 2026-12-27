@@ -1,6 +1,9 @@
-#requires -RunAsAdministrator
-#requires -Version 5.1
 <#
+.SYNOPSIS
+DC/admin-side trust repair over PowerShell Remoting
+.EXAMPLE
+.\scripts\blue-ridge-dc-domain-trust-repair.ps1 -WhatIf
+.DESCRIPTION
 Blue Ridge DC Domain Trust Repair
 
 Purpose:
@@ -27,6 +30,12 @@ Does not:
 - Blindly reset the AD computer account
 #>
 
+#requires -RunAsAdministrator
+#requires -Version 5.1
+
+[CmdletBinding(SupportsShouldProcess)]
+param([switch]$NoReboot)
+if (!$PSCmdlet.ShouldProcess($env:COMPUTERNAME,'Run interactive dc-domain-trust-repair workflow')) { return }
 $ErrorActionPreference = "Continue"
 
 $BRRoot = "C:\ProgramData\BlueRidge"
@@ -152,6 +161,12 @@ if ([string]::IsNullOrWhiteSpace($dcChoice)) {
     $DomainController = $dcChoice.Trim()
 }
 
+    $domain = [System.DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain()
+    if ($domain.Name -ne $DomainName) { throw 'Computer domain mismatch' }
+    $verified = @($domain.DomainControllers | Where-Object { $_.Name -eq $DomainController -or $_.Name.Split('.')[0] -eq $DomainController })
+    if ($verified.Count -ne 1) { throw 'Cannot verify controller in computer domain' }
+    $DomainController = $verified[0].Name
+    Resolve-DnsName -Name $DomainController -ErrorAction Stop | Out-Null
 Write-BRLog "Domain controller selected for repair: $DomainController"
 
 if ($adModuleAvailable) {
@@ -273,7 +288,8 @@ if ($confirm -ne "REPAIRTRUST") {
 $remoteScript = {
     param(
         [string]$RepairDC,
-        [pscredential]$RepairCredential
+        [pscredential]$RepairCredential,
+        [string]$ExpectedDomain
     )
 
     $result = [ordered]@{}
@@ -281,6 +297,10 @@ $remoteScript = {
     $cs = Get-CimInstance Win32_ComputerSystem
 
     $result.ComputerName = $env:COMPUTERNAME
+    if ($cs.DomainRole -in 4,5 -or $cs.Domain -ne $ExpectedDomain) { throw 'Expected a member of the selected domain' }
+    Resolve-DnsName -Name $RepairDC -ErrorAction Stop | Out-Null
+    w32tm /query /status | Out-Null
+    if ($LASTEXITCODE) { throw 'Check time synchronization on the target first' }
     $result.Domain = $cs.Domain
     $result.PartOfDomain = $cs.PartOfDomain
     $result.CurrentUser = $cs.UserName
@@ -303,7 +323,7 @@ $remoteScript = {
     $result.BeforeHealthy = $before
 
     try {
-        Test-ComputerSecureChannel -Repair -Server $RepairDC -Credential $RepairCredential -Verbose
+        $result.RepairReturned = Test-ComputerSecureChannel -Repair -Server $RepairDC -Credential $RepairCredential -Verbose -ErrorAction Stop
         $result.RepairAttempted = $true
     } catch {
         $result.RepairAttempted = $false
@@ -330,9 +350,11 @@ $remoteScript = {
     }
 
     $result.AfterHealthy = $after
+    if (!$after) { return [pscustomobject]$result }
 
     try {
         klist.exe purge | Out-Null
+        if ($LASTEXITCODE) { throw "Command failed ($LASTEXITCODE)" }
         $result.KerberosPurged = $true
     } catch {
         $result.KerberosPurged = $false
@@ -341,6 +363,7 @@ $remoteScript = {
 
     try {
         gpupdate.exe /force | Out-Null
+        if ($LASTEXITCODE) { throw "Command failed ($LASTEXITCODE)" }
         $result.GpupdateRan = $true
     } catch {
         $result.GpupdateRan = $false
@@ -357,7 +380,7 @@ try {
         -ComputerName $TargetComputer `
         -Credential $cred `
         -ScriptBlock $remoteScript `
-        -ArgumentList $DomainController, $cred `
+        -ArgumentList $DomainController, $cred, $DomainName `
         -ErrorAction Stop
 } catch {
     Write-BRLog "Remote repair failed: $($_.Exception.Message)"
@@ -385,13 +408,13 @@ if ($repairResult.AfterHealthy -eq $true) {
     Write-Host "Trust appears healthy after repair."
     Write-Host ""
 
-    $reboot = Read-Host "Reboot target computer now? Type REBOOT to restart $TargetComputer"
+    $reboot = if (!$NoReboot) { Read-Host "Reboot target computer now? Type REBOOT to restart $TargetComputer" }
 
     if ($reboot -eq "REBOOT") {
         Write-BRLog "Admin chose remote reboot for $TargetComputer."
 
         try {
-            Restart-Computer -ComputerName $TargetComputer -Credential $cred -Force -ErrorAction Stop
+            Restart-Computer -ComputerName $TargetComputer -Credential $cred -ErrorAction Stop
             Write-BRLog "Remote reboot command sent to $TargetComputer."
             Write-Host "Remote reboot command sent."
         } catch {
@@ -416,6 +439,7 @@ if ($repairResult.AfterHealthy -eq $true) {
     Write-Host "    Whether WinRM is working under a cached/admin credential"
     Write-Host "    Full domain rejoin if repair cannot complete"
     Write-BRLog "Trust repair did not verify cleanly."
+    exit 1
 }
 
 Write-BRLog "=== Blue Ridge DC Domain Trust Repair completed ==="

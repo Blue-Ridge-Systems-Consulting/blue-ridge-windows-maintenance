@@ -1,18 +1,21 @@
-#requires -RunAsAdministrator
-#requires -Version 5.1
 <#
+.SYNOPSIS
+Monthly update enforcement using built-in Windows Update components
+.EXAMPLE
+.\scripts\blue-ridge-windows-update-enforcer-install.ps1 -WhatIf
+.DESCRIPTION
 Blue Ridge Windows Update Enforcer
 
 Purpose:
 - Force Windows to check for and install pending software updates
 - Retry once if updates fail
-- Ignore remaining failures after the second pass
-- Force reboot after installed updates finish
-- Schedule monthly run on the 3rd Sunday at 2:00 AM
+- Report remaining failures after retry
+- Default to no reboot. Optional restart requires an idle maintenance window
+- Schedule monthly run on the 3rd Sunday at the selected start hour
 
 Schedule:
 - Third Sunday of every month
-- 2:00 AM
+- the selected start hour
 - Runs as SYSTEM
 
 Notes:
@@ -23,7 +26,19 @@ Notes:
 - Does not install drivers intentionally
 #>
 
-$ErrorActionPreference = "Continue"
+#requires -RunAsAdministrator
+#requires -Version 5.1
+
+[CmdletBinding(SupportsShouldProcess)]
+param(
+    [ValidateSet('Never','Required','AfterInstall')][string]$RebootPolicy='Never',
+    [ValidateRange(0,23)][int]$WindowStartHour=2,
+    [ValidateRange(1,12)][int]$WindowHours=2,
+    [switch]$NoReboot
+)
+if ($NoReboot) { $RebootPolicy='Never' }
+if (!$PSCmdlet.ShouldProcess('Monthly update task',"Install runner with reboot policy $RebootPolicy")) { return }
+$ErrorActionPreference = "Stop"
 
 $BRRoot       = "C:\ProgramData\BlueRidge"
 $LogDir       = "$BRRoot\Logs"
@@ -93,11 +108,11 @@ function Start-UpdateServices {
 
     foreach ($Svc in $Services) {
         try {
-            Set-Service -Name $Svc -StartupType Manual -ErrorAction SilentlyContinue
-            Start-Service -Name $Svc -ErrorAction SilentlyContinue
+            Start-Service -Name $Svc -ErrorAction Stop
             Write-BRLog "Service checked/started: $Svc"
         } catch {
             Write-BRLog "Could not start service $Svc : $($_.Exception.Message)"
+            throw
         }
     }
 }
@@ -112,7 +127,7 @@ function Get-PendingUpdates {
         # Software updates only. Do not intentionally pull driver updates here.
         $SearchResult = $Searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
 
-        return $SearchResult.Updates
+        return ,$SearchResult.Updates
     } catch {
         Write-BRLog "Windows Update search failed: $($_.Exception.Message)"
         return $null
@@ -246,9 +261,9 @@ function Install-PendingUpdates {
             # 4 = Failed
             # 5 = Aborted
 
-            if ($UpdateResult.ResultCode -eq 2 -or $UpdateResult.ResultCode -eq 3) {
+            if ($UpdateResult.ResultCode -eq 2) {
                 $InstalledCount++
-                Write-BRLog "Installed or partially installed: $($Update.Title) | ResultCode: $($UpdateResult.ResultCode)"
+                Write-BRLog "Installed: $($Update.Title) | ResultCode: $($UpdateResult.ResultCode)"
             } else {
                 $FailedCount++
                 Write-BRLog "Update failed or did not install: $($Update.Title) | ResultCode: $($UpdateResult.ResultCode) | HResult: $($UpdateResult.HResult)"
@@ -316,7 +331,7 @@ if ($Pass1.FailedCount -gt 0) {
     $Pass2 = Install-PendingUpdates -PassName "Second pass retry"
 
     $TotalInstalled += $Pass2.InstalledCount
-    $TotalFailed += $Pass2.FailedCount
+    $TotalFailed = $Pass2.FailedCount
 
     if ($Pass2.RebootRequired) {
         $NeedsReboot = $true
@@ -332,27 +347,59 @@ if (Test-PendingReboot) {
 
 Write-BRLog "Update run summary: Installed=$TotalInstalled FailedOrSkipped=$TotalFailed RebootNeeded=$NeedsReboot"
 
-if ($TotalInstalled -gt 0 -or $NeedsReboot) {
-    Write-BRLog "Installed updates or pending reboot detected. Forcing reboot in 60 seconds."
-    shutdown.exe /r /f /t 60 /c "Blue Ridge Windows Update Enforcer completed updates and is forcing a reboot."
-} else {
-    Write-BRLog "No updates installed and no reboot required. No reboot will be forced."
+function Test-RebootWindow {
+    param([string]$Policy,[bool]$Required,[int]$Installed,[datetime]$Now,[int]$Start,[int]$Hours)
+    $elapsed = ($Now.TimeOfDay.TotalMinutes - 60*$Start + 1440) % 1440
+    return ($elapsed -lt 60*$Hours -and ($Policy -eq 'Required' -and $Required -or
+        $Policy -eq 'AfterInstall' -and ($Required -or $Installed -gt 0)))
 }
+function Invoke-UpdateRestart {
+    param([string]$Policy,[bool]$Required,[int]$Installed,[datetime]$Now,
+        [int]$Start,[int]$Hours,[Parameter(Mandatory)][scriptblock]$Restart)
+    if (!(Test-RebootWindow $Policy $Required $Installed $Now $Start $Hours)) {
+        Write-BRLog 'No restart requested under current policy and window.'
+        return
+    }
+    $sessions = @(Get-CimInstance Win32_LogonSession -ErrorAction Stop |
+        Where-Object { $_.LogonType -in 2,7,10,11,12,13 })
+    if ($sessions.Count) {
+        Write-BRLog 'Interactive logons present. Restart deferred.'
+        return
+    }
+    Write-BRLog 'Requesting non-forced restart during approved window.'
+    & $Restart
+}
+Invoke-UpdateRestart '__POLICY__' $NeedsReboot $TotalInstalled (Get-Date) __START__ __HOURS__ -Restart {
+    shutdown.exe /r /t 0
+    if ($LASTEXITCODE -ne 0) { throw "Restart request failed ($LASTEXITCODE)" }
+}
+if ($TotalFailed -gt 0) { exit 1 }
 
 Write-BRLog "=== Blue Ridge Windows Update Enforcer completed ==="
 '@
 
+$UpdateScriptContent = $UpdateScriptContent.Replace('__POLICY__',$RebootPolicy).Replace('__START__',"$WindowStartHour").Replace('__HOURS__',"$WindowHours")
 [void][scriptblock]::Create($UpdateScriptContent)
-Set-Content -Path $UpdateScript -Value $UpdateScriptContent -Encoding UTF8
+$previous = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object TaskName -eq $TaskName)
+$archive = Join-Path $BRRoot ("Before-" + [guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $archive -ErrorAction Stop | Out-Null
+if ($previous.Count) {
+    $xml = Export-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop
+    if (!$xml) { throw 'Task export failed' }
+    $xml | Set-Content (Join-Path $archive 'task.xml') -Encoding Unicode -ErrorAction Stop
+}
+if (Test-Path -LiteralPath $UpdateScript) { Copy-Item -LiteralPath $UpdateScript -Destination $archive -ErrorAction Stop }
+Write-BRLog "Previous task and runner, if present: $archive"
+Set-Content -Path $UpdateScript -Value $UpdateScriptContent -Encoding UTF8 -ErrorAction Stop
 
 Write-BRLog "Wrote update enforcer script to: $UpdateScript"
 
 # ------------------------------------------------------------
-# Create scheduled task for 3rd Sunday at 2:00 AM
+# Create scheduled task for 3rd Sunday at the selected start hour
 # Using schtasks because it cleanly supports THIRD SUN monthly syntax
 # ------------------------------------------------------------
 
-Write-BRLog "Creating or updating scheduled task for the 3rd Sunday of every month at 2:00 AM."
+Write-BRLog "Creating or updating scheduled task for the 3rd Sunday of every month at the selected start hour."
 
 $TaskCommand = "PowerShell.exe -NoProfile -ExecutionPolicy Bypass -File `"$UpdateScript`""
 
@@ -363,7 +410,7 @@ schtasks.exe `
     /SC MONTHLY `
     /MO THIRD `
     /D SUN `
-    /ST 02:00 `
+    /ST ("{0:00}:00" -f $WindowStartHour) `
     /RU SYSTEM `
     /RL HIGHEST `
     /F | Out-Null
@@ -386,7 +433,7 @@ Write-Host "Scheduled task:"
 Write-Host "    $TaskName"
 Write-Host ""
 Write-Host "Schedule:"
-Write-Host "    3rd Sunday of every month at 2:00 AM"
+Write-Host "    3rd Sunday of every month at the selected start hour"
 Write-Host ""
 Write-Host "Update script:"
 Write-Host "    $UpdateScript"

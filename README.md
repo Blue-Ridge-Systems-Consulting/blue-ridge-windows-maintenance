@@ -12,6 +12,25 @@ The guiding rule is simple:
 
 These scripts favor conservative, inspectable PowerShell workflows instead of destructive resets, random service disabling, registry-cleaner folklore, profile deletion, app removal, or immediate domain rejoin work.
 
+## Safe first run
+
+Read the [operator checklist](RUNBOOK.md#maintenance-safeguards). All original
+tools remain standalone. The optional launcher records diagnostic execution
+and leaves existing report destinations intact. Choose an unused summary path.
+
+~~~powershell
+.\scripts\Invoke-BlueRidgeDiagnostic.ps1 -Name windows-health-report -Json -LogPath .\health-run.json
+.\scripts\blue-ridge-startup-app-checker.ps1 -ReportOnly
+.\scripts\blue-ridge-win11-standard-maintenance.ps1 -WhatIf
+.\scripts\blue-ridge-windows-update-enforcer-install.ps1 -NoReboot -WhatIf
+~~~
+
+The launcher reports completion as 0, failure as 1 and warnings as 2.
+Review the underlying diagnostic reports for machine health and coverage.
+Suppressed provider errors can still leave individual fields unavailable.
+The pending reboot tool's own RMM mode returns 3010 for a detected restart
+and 2 for an incomplete negative check.
+
 ## Repository layout
 
 ```text

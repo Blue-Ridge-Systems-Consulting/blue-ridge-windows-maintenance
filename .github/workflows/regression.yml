@@ -22,3 +22,28 @@ jobs:
           }
           Import-Module PSScriptAnalyzer -ErrorAction Stop
           Invoke-ScriptAnalyzer -Path scripts -Recurse -Severity Error -EnableExit
+      - name: Parse with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($file in Get-ChildItem scripts -Recurse -File -Filter *.ps1) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
+            if ($errors.Count) { throw "Parser errors in $($file.Name) on lines $($errors.Extent.StartLineNumber)" }
+          }
+      - name: Test isolated maintenance functions under PowerShell 7
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pester = Import-Module Pester -MinimumVersion 5.5.0 -PassThru
+          $manifest = Join-Path $pester.ModuleBase 'Pester.psd1'
+          "WM_PESTER_MANIFEST=$manifest" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $result = Invoke-Pester ./tests -PassThru
+          if (!$result.TotalCount -or $result.Result -ne 'Passed') { throw 'Maintenance tests failed' }
+      - name: Test isolated maintenance functions under Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module $env:WM_PESTER_MANIFEST -MinimumVersion 5.5.0
+          $result = Invoke-Pester ./tests -PassThru
+          if (!$result.TotalCount -or $result.Result -ne 'Passed') { throw 'Maintenance tests failed' }
