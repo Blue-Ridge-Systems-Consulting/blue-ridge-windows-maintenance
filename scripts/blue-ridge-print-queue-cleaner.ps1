@@ -1,6 +1,9 @@
-#requires -RunAsAdministrator
-#requires -Version 5.1
 <#
+.SYNOPSIS
+Safe print queue and spool-folder cleanup
+.EXAMPLE
+.\scripts\blue-ridge-print-queue-cleaner.ps1 -WhatIf
+.DESCRIPTION
 Blue Ridge Print Queue Cleaner
 
 Purpose:
@@ -23,6 +26,12 @@ Does not:
 - Change default printer
 #>
 
+#requires -RunAsAdministrator
+#requires -Version 5.1
+
+[CmdletBinding(SupportsShouldProcess)]
+param()
+if (!$PSCmdlet.ShouldProcess($env:COMPUTERNAME,'Run interactive queue-cleaner workflow')) { return }
 $ErrorActionPreference = "Continue"
 
 $BRRoot = "C:\ProgramData\BlueRidge"
@@ -101,26 +110,15 @@ function Show-PrintJobs {
     }
 }
 
-function Stop-PrintSpooler {
-    Write-BRLog "Stopping Print Spooler."
-
+function Invoke-SpoolCleanup {
+    param($spooler)
     try {
-        Stop-Service -Name Spooler -Force -ErrorAction Stop
-        Write-BRLog "Print Spooler stopped."
-    } catch {
-        Write-BRLog "Could not stop Print Spooler cleanly: $($_.Exception.Message)"
-    }
-}
-
-function Start-PrintSpooler {
-    Write-BRLog "Starting Print Spooler."
-
-    try {
-        Start-Service -Name Spooler -ErrorAction Stop
-        Set-Service -Name Spooler -StartupType Automatic
-        Write-BRLog "Print Spooler started and set to Automatic."
-    } catch {
-        Write-BRLog "Could not start Print Spooler: $($_.Exception.Message)"
+        Stop-Service Spooler -ErrorAction Stop
+        $spooler.WaitForStatus('Stopped',[timespan]::FromSeconds(15))
+        Clear-SpoolFolder
+    } finally {
+        Start-Service Spooler -ErrorAction Stop
+        $spooler.WaitForStatus('Running',[timespan]::FromSeconds(15))
     }
 }
 
@@ -130,41 +128,13 @@ function Clear-SpoolFolder {
     Write-BRLog "Clearing spool folder: $spoolPath"
 
     if (-not (Test-Path $spoolPath)) {
-        Write-BRLog "Spool folder not found: $spoolPath"
-        return
+        throw "Spool folder not found: $spoolPath"
     }
 
-    try {
-        Get-ChildItem -Path $spoolPath -Force -ErrorAction SilentlyContinue |
-            Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
-
-        Write-BRLog "Spool folder cleared."
-    } catch {
-        Write-BRLog "Could not fully clear spool folder: $($_.Exception.Message)"
-    }
-}
-
-function Clear-PrintJobsPowerShell {
-    Write-BRLog "Attempting to clear print jobs using PowerShell print commands."
-
-    try {
-        $printers = Get-Printer -ErrorAction SilentlyContinue
-
-        foreach ($printer in $printers) {
-            $jobs = Get-PrintJob -PrinterName $printer.Name -ErrorAction SilentlyContinue
-
-            foreach ($job in $jobs) {
-                try {
-                    Write-BRLog "Removing print job ID $($job.ID) from printer $($printer.Name): $($job.DocumentName)"
-                    Remove-PrintJob -PrinterName $printer.Name -ID $job.ID -ErrorAction Stop
-                } catch {
-                    Write-BRLog "Could not remove job ID $($job.ID) from $($printer.Name): $($_.Exception.Message)"
-                }
-            }
-        }
-    } catch {
-        Write-BRLog "PowerShell print job cleanup issue: $($_.Exception.Message)"
-    }
+    Get-ChildItem -LiteralPath $spoolPath -File -Force -ErrorAction Stop |
+        Remove-Item -Force -ErrorAction Stop
+    if (Get-ChildItem -LiteralPath $spoolPath -File -Force -ErrorAction Stop) { throw 'Queue files remain' }
+    Write-BRLog "Spool folder cleared."
 }
 
 function Resume-PausedPrinters {
@@ -207,17 +177,11 @@ Write-BRLog "=== Blue Ridge Print Queue Cleaner started ==="
 Show-PrinterStatus -Label "Printer status before cleanup"
 Show-PrintJobs -Label "Print jobs before cleanup"
 
-Clear-PrintJobsPowerShell
+$spooler = Get-Service Spooler -ErrorAction Stop
+if ($spooler.Status -ne 'Running') { throw 'Spooler was not running. Review service state first.' }
+if ((Read-Host 'Type CLEAR to permanently discard all queued print jobs') -cne 'CLEAR') { return }
+Invoke-SpoolCleanup $spooler
 
-Stop-PrintSpooler
-Start-Sleep -Seconds 3
-
-Clear-SpoolFolder
-
-Start-Sleep -Seconds 2
-Start-PrintSpooler
-
-Start-Sleep -Seconds 3
 Resume-PausedPrinters
 Clear-PrinterErrorStates
 

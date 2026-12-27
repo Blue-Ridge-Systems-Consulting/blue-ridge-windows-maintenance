@@ -1,10 +1,18 @@
+<#
+.SYNOPSIS
+Restores backed-up Run entries, moved Startup-folder items, and disabled startup tasks
+.EXAMPLE
+.\scripts\restore\blue-ridge-startup-app-restore.ps1 -WhatIf
+#>
+
 #requires -RunAsAdministrator
 #requires -Version 5.1
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess)]
 param(
     [string]$ToolRoot = 'C:\ProgramData\BlueRidge\StartupAppChecker'
 )
 
+if (!$PSCmdlet.ShouldProcess($ToolRoot,'Restore selected startup entries')) { return }
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $disabledFolder = Join-Path $ToolRoot 'DisabledStartupItems'
@@ -20,6 +28,21 @@ function Write-Info { param([string]$Text) Write-Host "[*] $Text" -ForegroundCol
 function Write-Ok { param([string]$Text) Write-Host "[+] $Text" -ForegroundColor Green }
 function Write-WarnMsg { param([string]$Text) Write-Host "[!] $Text" -ForegroundColor Yellow }
 
+function Restore-RegistryStartup {
+    param($item)
+    $ErrorActionPreference = 'Stop'
+    if (-not (Test-Path $item.OriginalPath)) { New-Item -Path $item.OriginalPath -Force | Out-Null }
+    $key = Get-Item -LiteralPath $item.OriginalPath
+    if ($item.Kind -notin 'String','ExpandString') { throw 'Unsupported registry type' }
+    if ($key.GetValueNames() -contains $item.OriginalName) { throw 'Registry entry already exists' }
+    New-ItemProperty -LiteralPath $item.OriginalPath -Name $item.OriginalName -Value $item.OriginalCommand -PropertyType $item.Kind | Out-Null
+    if ($key.GetValueKind($item.OriginalName).ToString() -ne $item.Kind -or
+        $key.GetValue($item.OriginalName,$null,'DoNotExpandEnvironmentNames') -cne $item.OriginalCommand) {
+        throw 'Restored registry entry could not be verified'
+    }
+    Remove-Item -Path $item.BackupPath -Recurse -Force
+}
+
 function Get-RegistryBackups {
     $items = @()
     foreach ($root in @('HKCU:\Software\BlueRidge\DisabledStartup','HKLM:\Software\BlueRidge\DisabledStartup')) {
@@ -30,6 +53,7 @@ function Get-RegistryBackups {
                 $items += [pscustomobject]@{
                     Type='Registry'; DisplayName=$p.OriginalName; BackupPath=$key.PSPath
                     OriginalPath=$p.OriginalPath; OriginalName=$p.OriginalName; OriginalCommand=$p.OriginalCommand
+                    Kind=if ($p.PSObject.Properties['OriginalKind']) { $p.OriginalKind } else { 'String' }
                 }
             } catch { Write-WarnMsg "Could not read registry backup $($key.PSPath)" }
         }
@@ -83,10 +107,7 @@ function Remove-CsvRecord {
 }
 
 try {
-    $items = @()
-    $items += Get-RegistryBackups
-    $items += Get-FolderBackups
-    $items += Get-TaskBackups
+    $items = @(Get-RegistryBackups; Get-FolderBackups; Get-TaskBackups)
     if (-not $items -or $items.Count -eq 0) { throw 'No disabled startup items were found.' }
 
     Write-Host ''
@@ -100,30 +121,37 @@ try {
     $selected | Format-Table Type,DisplayName,OriginalPath -AutoSize
     if ((Read-Host 'Type RESTORE to continue') -ne 'RESTORE') { Write-Info 'Restore cancelled'; return }
 
+    $failed = 0
     foreach ($item in $selected) {
         try {
             switch ($item.Type) {
                 'Registry' {
-                    if (-not (Test-Path $item.OriginalPath)) { New-Item -Path $item.OriginalPath -Force | Out-Null }
-                    New-ItemProperty -Path $item.OriginalPath -Name $item.OriginalName -Value $item.OriginalCommand -PropertyType String -Force | Out-Null
-                    Remove-Item -Path $item.BackupPath -Recurse -Force
+                    Restore-RegistryStartup $item
                     Write-Ok "Restored registry startup item: $($item.DisplayName)"
                 }
                 'Startup Folder' {
                     if (-not $item.OriginalPath) { throw 'Original Startup-folder path is unavailable in startup-review.csv.' }
                     New-Item -ItemType Directory -Path (Split-Path $item.OriginalPath -Parent) -Force | Out-Null
-                    Move-Item $item.BackupPath $item.OriginalPath -Force
+                    if (Test-Path -LiteralPath $item.OriginalPath) { throw 'Destination already exists' }
+                    $hash = (Get-FileHash -LiteralPath $item.BackupPath).Hash
+                    [IO.File]::Copy($item.BackupPath,$item.OriginalPath,$false)
+                    if ((Get-FileHash -LiteralPath $item.OriginalPath).Hash -ne $hash) { throw 'File verification failed' }
+                    Remove-Item -LiteralPath $item.BackupPath
                     Remove-CsvRecord -Path $disabledFolderCsv -Keep { $_.BackupPath -ne $item.BackupPath }
                     Write-Ok "Restored Startup-folder item: $($item.DisplayName)"
                 }
                 'Scheduled Task' {
                     Enable-ScheduledTask -TaskName $item.TaskName -TaskPath $item.TaskPath -ErrorAction Stop | Out-Null
+                    if ((Get-ScheduledTask -TaskName $item.TaskName -TaskPath $item.TaskPath -ErrorAction Stop).State -eq 'Disabled') {
+                        throw 'Task is still disabled'
+                    }
                     Remove-CsvRecord -Path $disabledTaskCsv -Keep { $_.TaskName -ne $item.TaskName -or $_.TaskPath -ne $item.TaskPath }
                     Write-Ok "Enabled scheduled task: $($item.DisplayName)"
                 }
             }
-        } catch { Write-WarnMsg "Could not restore $($item.DisplayName): $($_.Exception.Message)" }
+        } catch { $failed++; Write-WarnMsg "Could not restore $($item.DisplayName): $($_.Exception.Message)" }
     }
+    if ($failed) { throw "$failed restore operations failed. Review retained backups." }
     Write-Ok 'Startup app restore workflow complete.'
 }
 finally { Stop-Transcript | Out-Null }

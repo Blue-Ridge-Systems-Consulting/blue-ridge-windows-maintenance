@@ -1,3 +1,10 @@
+<#
+.SYNOPSIS
+Domain join, secure channel, DNS, DC, time, Kerberos, Group Policy, SYSVOL, and NETLOGON diagnostics
+.EXAMPLE
+.\scripts\domain\blue-ridge-domain-trust-diagnostics.ps1
+#>
+
 #requires -RunAsAdministrator
 #requires -Version 5.1
 [CmdletBinding()]
@@ -16,7 +23,11 @@ Start-Transcript -Path $log -Append | Out-Null
 
 function Invoke-TextCommand {
     param([string]$File,[string[]]$Arguments)
-    try { (& $File @Arguments 2>&1 | Out-String).Trim() } catch { "ERROR: $($_.Exception.Message)" }
+    try {
+        $output = (& $File @Arguments 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE) { return "ERROR $LASTEXITCODE - $output" }
+        return $output
+    } catch { "ERROR: $($_.Exception.Message)" }
 }
 function Try-Value { param([scriptblock]$Script) try { & $Script } catch { $null } }
 
@@ -37,7 +48,7 @@ try {
     $timeStatus = Invoke-TextCommand 'w32tm.exe' @('/query','/status')
     $timeSource = Invoke-TextCommand 'w32tm.exe' @('/query','/source')
     $dcDiscovery = if ($partOfDomain) { Invoke-TextCommand 'nltest.exe' @("/dsgetdc:$domain") } else { 'Not domain joined' }
-    $secureVerify = if ($partOfDomain) { Invoke-TextCommand 'nltest.exe' @('/sc_verify:' + $domain) } else { 'Not domain joined' }
+    $secureVerify = if ($partOfDomain) { Invoke-TextCommand 'nltest.exe' @('/sc_query:' + $domain) } else { 'Not domain joined' }
     $logonServer = $env:LOGONSERVER
     $kerberos = if ($partOfDomain) { Invoke-TextCommand 'klist.exe' @() } else { 'Not domain joined' }
     $gp = if ($partOfDomain) { Invoke-TextCommand 'gpresult.exe' @('/r','/scope','computer') } else { 'Not domain joined' }

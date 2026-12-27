@@ -1,6 +1,9 @@
-#requires -RunAsAdministrator
-#requires -Version 5.1
 <#
+.SYNOPSIS
+Review-first startup audit and disable workflow
+.EXAMPLE
+.\scripts\blue-ridge-startup-app-checker.ps1 -WhatIf
+.DESCRIPTION
 Blue Ridge Startup App Checker
 
 Purpose:
@@ -29,6 +32,12 @@ Does not check/disable:
 - Store app background permissions
 #>
 
+#requires -RunAsAdministrator
+#requires -Version 5.1
+
+[CmdletBinding(SupportsShouldProcess)]
+param([switch]$ReportOnly)
+if (!$PSCmdlet.ShouldProcess($env:COMPUTERNAME,'Run interactive app-checker workflow')) { return }
 $ErrorActionPreference = "Continue"
 
 $BRRoot = "C:\ProgramData\BlueRidge"
@@ -256,21 +265,34 @@ function Backup-AndRemoveRegistryValue {
             return
         }
 
-        $safeName = New-SafeId -Text "$Path|$Name"
-        $backupPath = Join-Path $backupRoot $safeName
-
-        New-Item -ItemType Directory -Force -Path $backupPath | Out-Null
-
-        New-ItemProperty -Path $backupPath -Name "OriginalPath" -Value $Path -PropertyType String -Force | Out-Null
-        New-ItemProperty -Path $backupPath -Name "OriginalName" -Value $Name -PropertyType String -Force | Out-Null
-        New-ItemProperty -Path $backupPath -Name "OriginalCommand" -Value $Command -PropertyType String -Force | Out-Null
-        New-ItemProperty -Path $backupPath -Name "DisabledOn" -Value (Get-Date).ToString("yyyy-MM-dd hh:mm:ss tt") -PropertyType String -Force | Out-Null
-
-        Remove-ItemProperty -Path $Path -Name $Name -Force -ErrorAction Stop
+        $ErrorActionPreference = 'Stop'
+        $source = Get-Item -LiteralPath $Path
+        $kind = $source.GetValueKind($Name).ToString()
+        if ($kind -notin 'String','ExpandString') { throw 'Unsupported registry type' }
+        $raw = $source.GetValue($Name,$null,'DoNotExpandEnvironmentNames')
+        if ($null -eq $raw -or $source.GetValue($Name) -cne $Command) { throw 'Entry changed since review' }
+        $backupPath = Join-Path $backupRoot ([guid]::NewGuid().ToString())
+        New-Item -Path $backupPath -Force | Out-Null
+        $fields = @{ OriginalPath=$Path; OriginalName=$Name; OriginalCommand=$raw
+            OriginalKind=$kind; DisabledOn=(Get-Date).ToString('o') }
+        foreach ($field in $fields.Keys) {
+            New-ItemProperty -LiteralPath $backupPath -Name $field -Value $fields[$field] -PropertyType String | Out-Null
+        }
+        $copy = Get-ItemProperty -LiteralPath $backupPath
+        foreach ($field in $fields.Keys) {
+            if ($copy.$field -cne $fields[$field]) { throw "Backup verification failed for $field" }
+        }
+        $source = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if ($source.GetValue($Name,$null,'DoNotExpandEnvironmentNames') -cne $raw -or
+            $source.GetValueKind($Name).ToString() -ne $kind) { throw 'Registry key changed during backup' }
+        if ($Name -match '[*?\[\]]') { throw 'Registry name requires manual handling' }
+        Remove-ItemProperty -LiteralPath $Path -Name $Name -Force -ErrorAction Stop
+        if ($source.GetValueNames() -contains $Name) { throw 'Registry removal did not verify' }
 
         Write-BRLog "Disabled registry startup item: $Name"
     } catch {
         Write-BRLog "Failed to disable registry startup item $Name : $($_.Exception.Message)"
+        throw
     }
 }
 
@@ -290,7 +312,11 @@ function Move-StartupFolderItem {
         $destName = "$timestamp-$Name"
         $destPath = Join-Path $DisabledStartupFolder $destName
 
-        Move-Item -Path $Path -Destination $destPath -Force -ErrorAction Stop
+        if (Test-Path -LiteralPath $destPath) { throw 'Backup already exists' }
+        $ErrorActionPreference = 'Stop'
+        $hash = (Get-FileHash -LiteralPath $Path).Hash
+        [IO.File]::Copy($Path,$destPath,$false)
+        if ((Get-FileHash -LiteralPath $destPath).Hash -ne $hash) { throw 'Backup mismatch' }
 
         [pscustomobject]@{
             Name = $Name
@@ -299,9 +325,15 @@ function Move-StartupFolderItem {
             DisabledOn = (Get-Date).ToString("o")
         } | Export-Csv -Path $DisabledFolderCsv -NoTypeInformation -Encoding UTF8 -Append
 
+        if (!(Import-Csv $DisabledFolderCsv | Where-Object { $_.BackupPath -eq $destPath -and $_.OriginalPath -eq $Path })) {
+            throw 'Backup metadata unavailable'
+        }
+        if ((Get-FileHash -LiteralPath $Path).Hash -ne $hash) { throw 'File changed during backup' }
+        Remove-Item -LiteralPath $Path -ErrorAction Stop
         Write-BRLog "Moved startup folder item to disabled folder: $Path -> $destPath"
     } catch {
         Write-BRLog "Failed to move startup folder item $Path : $($_.Exception.Message)"
+        throw
     }
 }
 
@@ -320,16 +352,22 @@ function Disable-StartupScheduledTask {
         $taskPath = $normalized.Substring(0, $lastSlash + 1)
         $taskName = $normalized.Substring($lastSlash + 1)
 
-        Disable-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction Stop | Out-Null
+        $ErrorActionPreference='Stop'
+        $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction Stop
+        if ($task.State -eq 'Disabled') { throw 'Task is already disabled' }
+        Export-ScheduledTask -TaskName $taskName -TaskPath $taskPath |
+            Set-Content (Join-Path $ToolRoot "task-$([guid]::NewGuid()).xml") -Encoding Unicode
         [pscustomobject]@{
             TaskName = $taskName
             TaskPath = $taskPath
             OriginalPath = $Path
             DisabledOn = (Get-Date).ToString("o")
         } | Export-Csv -Path $DisabledTaskCsv -NoTypeInformation -Encoding UTF8 -Append
+        Disable-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction Stop | Out-Null
         Write-BRLog "Disabled scheduled task: $Path"
     } catch {
         Write-BRLog "Failed to disable scheduled task $Path : $($_.Exception.Message)"
+        throw
     }
 }
 
@@ -361,6 +399,7 @@ $allItems |
     Export-Csv -Path $ReviewCsv -NoTypeInformation -Encoding UTF8
 
 Write-BRLog "Startup review CSV created: $ReviewCsv"
+if ($ReportOnly) { return }
 
 Write-Host ""
 Write-Host "============================================================"
@@ -422,7 +461,11 @@ if ($confirm -ne "DISABLE") {
     exit 0
 }
 
-foreach ($item in $toDisable) {
+foreach ($decision in $toDisable) {
+    $match = @($allItems | Where-Object { $_.Id -ceq $decision.Id -and $_.Source -ceq $decision.Source -and
+        $_.Path -ceq $decision.Path -and $_.Name -ceq $decision.Name -and $_.Command -ceq $decision.Command })
+    if ($match.Count -ne 1) { throw 'Review CSV does not match original inventory' }
+    $item = $match[0]
     switch ($item.Source) {
         "Registry" {
             Backup-AndRemoveRegistryValue `

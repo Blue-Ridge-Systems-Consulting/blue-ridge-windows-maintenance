@@ -1,6 +1,9 @@
-#requires -RunAsAdministrator
-#requires -Version 5.1
 <#
+.SYNOPSIS
+Installs recurring maintenance. Remote access and support account creation require separate switches.
+.EXAMPLE
+.\scripts\blue-ridge-win11-standard-maintenance.ps1 -WhatIf
+.DESCRIPTION
 Blue Ridge Windows 11 Standard Maintenance Baseline
 
 Purpose:
@@ -8,7 +11,7 @@ Purpose:
 - Does not aggressively disable services
 - Does not remove applications
 - Does not delete user documents, Downloads, Desktop files, bookmarks, passwords, extensions, or browser profiles
-- Enables Blue Ridge support access through a local admin account, SSH, and RDP
+- Optional support account, SSH and RDP require explicit selection
 - Creates a scheduled maintenance task that runs Tuesday and Friday at 2:00 AM
 - Keeps minimal maintenance logs only, not full system or user inventory
 
@@ -16,12 +19,40 @@ Recommended use:
 1. Upgrade Windows 11 Home to Pro if RDP hosting is needed
 2. Reboot
 3. Run this script elevated
-4. Supply a strong Blue-Ridge account password when prompted
+4. Use -CreateSupportAccount only when a new local administrator is approved
 5. Reboot
 6. Test SSH and RDP
 #>
 
-$ErrorActionPreference = "Continue"
+#requires -RunAsAdministrator
+#requires -Version 5.1
+
+[CmdletBinding(SupportsShouldProcess)]
+param([switch]$CreateSupportAccount,[switch]$EnableRdp,[switch]$InstallOpenSSH,
+    [string[]]$ManagementAddress,[switch]$ApplyPowerSettings,[switch]$TuneDefender)
+if (!$PSCmdlet.ShouldProcess('Workstation','Install maintenance task and run initial cleanup and repair')) { return }
+$ErrorActionPreference = 'Stop'
+if ($EnableRdp -or $InstallOpenSSH) {
+    if (!$ManagementAddress) { throw 'Supply explicit management IP addresses or CIDR ranges' }
+    foreach ($entry in $ManagementAddress) {
+        $parts = $entry.Split('/')
+        $ip = [ipaddress]::None
+        if ($parts.Count -gt 2 -or ![ipaddress]::TryParse($parts[0],[ref]$ip) -or
+            ($parts.Count -eq 2 -and ($parts[1] -notmatch '^[1-9][0-9]{0,2}$' -or [int]$parts[1] -gt 8*$ip.GetAddressBytes().Length))) {
+            throw 'Invalid management IP address or prefix'
+        }
+    }
+}
+function Set-ManagementRule {
+    param([string]$Name,[int]$Port)
+    $rule = Get-NetFirewallRule -Name $Name -ErrorAction SilentlyContinue
+    $scope = @{Direction='Inbound';Action='Allow';Protocol='TCP';LocalPort=$Port
+        Profile=@('Domain','Private');RemoteAddress=$ManagementAddress;Enabled='True';ErrorAction='Stop'}
+    if ($rule) { Set-NetFirewallRule -Name $Name @scope }
+    else { New-NetFirewallRule -Name $Name -DisplayName $Name @scope | Out-Null }
+    Write-Warning 'Review other effective firewall rules separately. Independent allow rules are cumulative.'
+}
+
 
 # ------------------------------------------------------------
 # Blue Ridge paths and settings
@@ -52,54 +83,6 @@ function Test-IsAdmin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Add-MemberSafely {
-    param(
-        [string]$Group,
-        [string]$Member
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Member)) {
-        return
-    }
-
-    try {
-        Add-LocalGroupMember -Group $Group -Member $Member -ErrorAction Stop
-        Write-BRLog "Added $Member to $Group."
-    } catch {
-        Write-BRLog "$Member may already be in $Group or could not be added. $($_.Exception.Message)"
-    }
-}
-
-function Ensure-FirewallRule {
-    param(
-        [string]$Name,
-        [string]$DisplayName,
-        [int]$Port
-    )
-
-    try {
-        $ExistingRule = Get-NetFirewallRule -Name $Name -ErrorAction SilentlyContinue
-
-        if (-not $ExistingRule) {
-            New-NetFirewallRule `
-                -Name $Name `
-                -DisplayName $DisplayName `
-                -Enabled True `
-                -Direction Inbound `
-                -Protocol TCP `
-                -Action Allow `
-                -LocalPort $Port | Out-Null
-
-            Write-BRLog "Created firewall rule: $DisplayName on TCP $Port."
-        } else {
-            Enable-NetFirewallRule -Name $Name -ErrorAction SilentlyContinue
-            Write-BRLog "Firewall rule already exists and was enabled: $DisplayName."
-        }
-    } catch {
-        Write-BRLog "Firewall rule issue for $DisplayName : $($_.Exception.Message)"
-    }
-}
-
 if (-not (Test-IsAdmin)) {
     Write-Host "Run this from PowerShell as Administrator."
     exit 1
@@ -117,10 +100,12 @@ Write-BRLog "=== Blue Ridge Windows 11 Standard Maintenance Baseline started ===
 # Create Blue-Ridge local admin user
 # ------------------------------------------------------------
 
+if ($CreateSupportAccount) {
 Write-BRLog "Checking local admin account: $BRUser"
 
 $existingUser = Get-LocalUser -Name $BRUser -ErrorAction SilentlyContinue
 
+$wasPresent = $null -ne $existingUser
 if (-not $existingUser) {
     Write-Host "Enter a strong password for the new $BRUser support account."
     $supportPassword = Read-Host "Password" -AsSecureString
@@ -140,9 +125,10 @@ if (-not $existingUser) {
         Write-BRLog "$BRUser created."
     } catch {
         Write-BRLog "Could not create $BRUser : $($_.Exception.Message)"
+        throw
     }
 } else {
-    Write-BRLog "$BRUser already exists. Skipping user creation."
+    Write-BRLog "$BRUser exists. Refusing to promote an existing non-administrator."
 }
 
 $existingUser = Get-LocalUser -Name $BRUser -ErrorAction SilentlyContinue
@@ -152,128 +138,37 @@ if (-not $existingUser) {
     exit 1
 }
 if (-not $existingUser.Enabled) {
-    Enable-LocalUser -Name $BRUser -ErrorAction Stop
-    Write-BRLog "Enabled existing local user $BRUser."
+    throw 'Existing support account is disabled. Review before proceeding.'
 }
-
-$AdministratorsGroup = (Get-LocalGroup -SID "S-1-5-32-544" -ErrorAction Stop).Name
-$RemoteDesktopUsersGroup = (Get-LocalGroup -SID "S-1-5-32-555" -ErrorAction Stop).Name
-
-Add-MemberSafely -Group $AdministratorsGroup -Member $BRUser
-
-try {
-    Set-LocalUser -Name $BRUser -PasswordNeverExpires $true
-    Write-BRLog "Password never expires set for $BRUser."
-} catch {
-    Write-BRLog "Could not set password-never-expires for $BRUser : $($_.Exception.Message)"
+$group = (Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction Stop).Name
+if (!(Get-LocalGroupMember -Group $group -ErrorAction Stop | Where-Object { $_.SID.Value -eq $existingUser.SID.Value })) {
+    if ($wasPresent) { throw 'Existing account requires independent membership review' }
+    if (!$PSCmdlet.ShouldProcess($existingUser.SID.Value,'Grant local administrator membership')) { throw 'Membership declined' }
+    Add-LocalGroupMember -Group $group -Member $existingUser -ErrorAction Stop
 }
-
-# ------------------------------------------------------------
-# Detect current user and add both users to Remote Desktop Users
-# ------------------------------------------------------------
-
-Write-BRLog "Detecting current console user."
-
-$CurrentUserFull = (Get-CimInstance Win32_ComputerSystem).UserName
-$CurrentUserShort = $null
-
-if ($CurrentUserFull) {
-    $CurrentUserShort = $CurrentUserFull.Split('\')[-1]
-    Write-BRLog "Detected current user: $CurrentUserFull"
-} else {
-    Write-BRLog "Could not detect current console user."
 }
-
-Add-MemberSafely -Group $RemoteDesktopUsersGroup -Member $BRUser
-
-if ($CurrentUserFull) {
-    Add-MemberSafely -Group $RemoteDesktopUsersGroup -Member $CurrentUserFull
-} elseif ($CurrentUserShort) {
-    Add-MemberSafely -Group $RemoteDesktopUsersGroup -Member $CurrentUserShort
+if ($EnableRdp -and $PSCmdlet.ShouldProcess('Remote Desktop','Configure NLA and scoped access')) {
+    Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' UserAuthentication 1 -ErrorAction Stop
+    Set-ManagementRule -Name 'BlueRidge-Allow-RDP-3389' -Port 3389
+    Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0 -ErrorAction Stop
+    Start-Service TermService -ErrorAction Stop
 }
-
-# ------------------------------------------------------------
-# Enable Remote Desktop
-# ------------------------------------------------------------
-
-Write-BRLog "Enabling Remote Desktop."
-
-try {
-    Set-ItemProperty `
-        -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
-        -Name "fDenyTSConnections" `
-        -Value 0
-
-    Set-ItemProperty `
-        -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
-        -Name "UserAuthentication" `
-        -Value 1
-
-    Set-Service -Name TermService -StartupType Automatic
-    Start-Service -Name TermService -ErrorAction SilentlyContinue
-
-    Write-BRLog "Remote Desktop enabled with Network Level Authentication."
-} catch {
-    Write-BRLog "Remote Desktop configuration issue: $($_.Exception.Message)"
-}
-
-# ------------------------------------------------------------
-# Firewall rules for RDP
-# ------------------------------------------------------------
-
-Write-BRLog "Configuring firewall for RDP."
-
-try {
-    Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
-    Ensure-FirewallRule -Name "BlueRidge-Allow-RDP-3389" -DisplayName "Blue Ridge Allow RDP 3389" -Port 3389
-} catch {
-    Write-BRLog "RDP firewall configuration issue: $($_.Exception.Message)"
-}
-
-# ------------------------------------------------------------
-# Install OpenSSH Server only if missing
-# ------------------------------------------------------------
-
-Write-BRLog "Checking OpenSSH Server optional feature."
-
-try {
-    $sshCap = Get-WindowsCapability -Online | Where-Object { $_.Name -like "OpenSSH.Server*" }
-
-    if ($sshCap -and $sshCap.State -eq "Installed") {
-        Write-BRLog "OpenSSH Server is already installed. Skipping install."
-    } else {
-        Write-BRLog "OpenSSH Server not installed. Installing optional feature."
-        Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
-        Write-BRLog "OpenSSH Server install complete."
+if ($InstallOpenSSH -and $PSCmdlet.ShouldProcess('OpenSSH Server','Install and scope access')) {
+    $cap = Get-WindowsCapability -Online -ErrorAction Stop | Where-Object Name -like 'OpenSSH.Server*' | Select-Object -First 1
+    if (!$cap) { throw 'OpenSSH Server unavailable' }
+    if ($cap.State -ne 'Installed') {
+        $result = Add-WindowsCapability -Online -Name $cap.Name -ErrorAction Stop
+        if (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue) {
+            Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -RemoteAddress $ManagementAddress -Profile Domain,Private -ErrorAction Stop
+        }
+        if ($result.RestartNeeded) { throw 'Restart required before enabling SSH' }
     }
-} catch {
-    Write-BRLog "OpenSSH Server feature check/install issue: $($_.Exception.Message)"
+    Set-ManagementRule -Name 'BlueRidge-Allow-SSH-22' -Port 22
+    Set-Service sshd -StartupType Automatic -ErrorAction Stop
+    Start-Service sshd -ErrorAction Stop
 }
 
-Write-BRLog "Configuring sshd service."
-
-try {
-    Set-Service -Name sshd -StartupType Automatic
-    Start-Service sshd -ErrorAction SilentlyContinue
-    Write-BRLog "sshd enabled and started."
-} catch {
-    Write-BRLog "sshd configuration issue: $($_.Exception.Message)"
-}
-
-# ------------------------------------------------------------
-# Firewall rules for SSH
-# ------------------------------------------------------------
-
-Write-BRLog "Configuring firewall for SSH."
-
-try {
-    Ensure-FirewallRule -Name "BlueRidge-Allow-SSH-22" -DisplayName "Blue Ridge Allow SSH 22" -Port 22
-    Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue | Enable-NetFirewallRule
-} catch {
-    Write-BRLog "SSH firewall configuration issue: $($_.Exception.Message)"
-}
-
-# ------------------------------------------------------------
+if ($ApplyPowerSettings) {
 # Power settings
 # ------------------------------------------------------------
 
@@ -281,21 +176,31 @@ Write-BRLog "Setting High Performance power behavior where available."
 
 try {
     powercfg /setactive SCHEME_MIN
+    if ($LASTEXITCODE) { throw "powercfg failed ($LASTEXITCODE)" }
 
     powercfg /change standby-timeout-ac 0
+    if ($LASTEXITCODE) { throw "powercfg failed ($LASTEXITCODE)" }
     powercfg /change hibernate-timeout-ac 0
+    if ($LASTEXITCODE) { throw "powercfg failed ($LASTEXITCODE)" }
     powercfg /change monitor-timeout-ac 30
+    if ($LASTEXITCODE) { throw "powercfg failed ($LASTEXITCODE)" }
 
     powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN 100
+    if ($LASTEXITCODE) { throw "powercfg failed ($LASTEXITCODE)" }
     powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX 100
+    if ($LASTEXITCODE) { throw "powercfg failed ($LASTEXITCODE)" }
     powercfg /setactive SCHEME_CURRENT
+    if ($LASTEXITCODE) { throw "powercfg failed ($LASTEXITCODE)" }
 
     Write-BRLog "Power settings adjusted."
 } catch {
     Write-BRLog "Power setting issue: $($_.Exception.Message)"
+    throw
 }
 
 # ------------------------------------------------------------
+}
+if ($TuneDefender) {
 # Microsoft Defender tuning, not disabling
 # ------------------------------------------------------------
 
@@ -313,6 +218,7 @@ try {
 }
 
 # ------------------------------------------------------------
+}
 # Write recurring maintenance script
 # ------------------------------------------------------------
 
@@ -321,7 +227,7 @@ Write-BRLog "Writing maintenance script: $MaintScript"
 $MaintenanceContent = @'
 #requires -RunAsAdministrator
 #requires -Version 5.1
-$ErrorActionPreference = "Continue"
+$ErrorActionPreference = 'Stop'
 
 $BRRoot = "C:\ProgramData\BlueRidge"
 $LogDir = "$BRRoot\Logs"
@@ -346,9 +252,11 @@ function Clear-FolderContents {
         Write-BRLog "Cleaning: $Path"
 
         try {
-            Get-ChildItem -Path $Path -Force -ErrorAction SilentlyContinue |
-                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath $Path -File -Force -ErrorAction Stop |
+                Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) -and !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+                Remove-Item -Force -ErrorAction Stop
         } catch {
+            $script:issues++
             Write-BRLog "Could not fully clean $Path : $($_.Exception.Message)"
         }
     }
@@ -418,94 +326,29 @@ function Clear-BrowserCaches {
             -BrowserName "Google Chrome" `
             -UserDataRoot "$UserRoot\AppData\Local\Google\Chrome\User Data"
 
-        Clear-FolderContents -Path "$UserRoot\AppData\Local\Temp"
-    }
-}
 
-function Configure-CleanMgrSageSet11 {
-    Write-BRLog "Configuring Disk Cleanup sageset 11."
-
-    $VolumeCaches = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches"
-
-    $Targets = @(
-        "Active Setup Temp Folders",
-        "BranchCache",
-        "Content Indexer Cleaner",
-        "D3D Shader Cache",
-        "Delivery Optimization Files",
-        "Diagnostic Data Viewer database files",
-        "Downloaded Program Files",
-        "Internet Cache Files",
-        "Language Pack",
-        "Old ChkDsk Files",
-        "Previous Installations",
-        "Recycle Bin",
-        "RetailDemo Offline Content",
-        "Setup Log Files",
-        "System error memory dump files",
-        "System error minidump files",
-        "Temporary Files",
-        "Temporary Setup Files",
-        "Thumbnail Cache",
-        "Update Cleanup",
-        "Upgrade Discarded Files",
-        "User file versions",
-        "Windows Defender",
-        "Windows Error Reporting Files",
-        "Windows ESD installation files",
-        "Windows Upgrade Log Files"
-    )
-
-    foreach ($Target in $Targets) {
-        $Path = Join-Path $VolumeCaches $Target
-
-        if (Test-Path $Path) {
-            try {
-                New-ItemProperty `
-                    -Path $Path `
-                    -Name "StateFlags0011" `
-                    -PropertyType DWord `
-                    -Value 2 `
-                    -Force | Out-Null
-            } catch {
-                Write-BRLog "Could not set cleanmgr flag for $Target : $($_.Exception.Message)"
-            }
-        }
     }
 }
 
 Write-BRLog "=== Blue Ridge maintenance started ==="
-
-Write-BRLog "Stopping Edge and Chrome so cache cleanup can complete."
-Get-Process msedge, chrome -ErrorAction SilentlyContinue |
-    Stop-Process -Force -ErrorAction SilentlyContinue
+$issues = 0
 
 Write-BRLog "Cleaning Windows temp folders."
 Clear-FolderContents -Path "C:\Windows\Temp"
 Clear-FolderContents -Path "$env:TEMP"
 
-Clear-BrowserCaches
-
-Write-BRLog "Clearing Recycle Bin."
-try {
-    Clear-RecycleBin -Force -ErrorAction SilentlyContinue
-} catch {
-    Write-BRLog "Recycle Bin cleanup issue: $($_.Exception.Message)"
-}
-
-Configure-CleanMgrSageSet11
-
-Write-BRLog "Running Disk Cleanup sageset 11."
-try {
-    Start-Process cleanmgr.exe -ArgumentList "/sagerun:11" -Wait -WindowStyle Hidden
-} catch {
-    Write-BRLog "Disk Cleanup issue: $($_.Exception.Message)"
+if (Get-Process msedge,chrome -ErrorAction SilentlyContinue) {
+    Write-BRLog 'Browser in use. Skipping browser caches.'
+} else {
+    Clear-BrowserCaches
 }
 
 Write-BRLog "Running DISM component cleanup."
 try {
     DISM /Online /Cleanup-Image /StartComponentCleanup
+    if ($LASTEXITCODE) { throw "DISM exit $LASTEXITCODE" }
 } catch {
+    $issues++
     Write-BRLog "DISM component cleanup issue: $($_.Exception.Message)"
 }
 
@@ -513,6 +356,7 @@ Write-BRLog "Updating Microsoft Defender signatures."
 try {
     Update-MpSignature
 } catch {
+    $issues++
     Write-BRLog "Defender signature update issue: $($_.Exception.Message)"
 }
 
@@ -520,6 +364,7 @@ Write-BRLog "Running Microsoft Defender quick scan."
 try {
     Start-MpScan -ScanType QuickScan
 } catch {
+    $issues++
     Write-BRLog "Defender quick scan issue: $($_.Exception.Message)"
 }
 
@@ -527,14 +372,26 @@ Write-BRLog "Running media-appropriate optimization on C:."
 try {
     Optimize-Volume C -Verbose
 } catch {
+    $issues++
     Write-BRLog "Optimize-Volume issue: $($_.Exception.Message)"
 }
 
+if ($issues) { Write-BRLog "Maintenance warnings: $issues"; exit 2 }
 Write-BRLog "=== Blue Ridge maintenance completed ==="
 '@
 
 [void][scriptblock]::Create($MaintenanceContent)
-Set-Content -Path $MaintScript -Value $MaintenanceContent -Encoding UTF8
+$previous = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object TaskName -eq $TaskName)
+$archive = Join-Path $BRRoot ("Before-" + [guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $archive -ErrorAction Stop | Out-Null
+if ($previous.Count) {
+    $xml = Export-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop
+    if (!$xml) { throw 'Task export failed' }
+    $xml | Set-Content (Join-Path $archive 'task.xml') -Encoding Unicode -ErrorAction Stop
+}
+if (Test-Path -LiteralPath $MaintScript) { Copy-Item -LiteralPath $MaintScript -Destination $archive -ErrorAction Stop }
+Write-BRLog "Previous task and runner, if present: $archive"
+Set-Content -Path $MaintScript -Value $MaintenanceContent -Encoding UTF8 -ErrorAction Stop
 
 # ------------------------------------------------------------
 # Run initial cleanup pass now
@@ -544,8 +401,11 @@ Write-BRLog "Running initial maintenance pass now."
 
 try {
     PowerShell.exe -NoProfile -ExecutionPolicy Bypass -File $MaintScript
+    if ($LASTEXITCODE -eq 2) { Write-Warning "Initial cleanup incomplete. Review maintenance.log" }
+    elseif ($LASTEXITCODE -ne 0) { throw "Review command exit code $LASTEXITCODE" }
 } catch {
     Write-BRLog "Initial maintenance pass issue: $($_.Exception.Message)"
+    throw
 }
 
 # ------------------------------------------------------------
@@ -556,16 +416,20 @@ Write-BRLog "Running DISM RestoreHealth."
 
 try {
     DISM /Online /Cleanup-Image /RestoreHealth
+    if ($LASTEXITCODE -ne 0) { throw "Review command exit code $LASTEXITCODE" }
 } catch {
     Write-BRLog "DISM RestoreHealth issue: $($_.Exception.Message)"
+    throw
 }
 
 Write-BRLog "Running SFC scan."
 
 try {
     sfc /scannow
+    if ($LASTEXITCODE -ne 0) { throw "Review command exit code $LASTEXITCODE" }
 } catch {
     Write-BRLog "SFC issue: $($_.Exception.Message)"
+    throw
 }
 
 Write-BRLog "Running media-appropriate optimization on C:."
@@ -641,6 +505,7 @@ try {
     }
 } catch {
     Write-BRLog "Scheduled task issue: $($_.Exception.Message)"
+    throw
 }
 
 # ------------------------------------------------------------
@@ -678,7 +543,7 @@ Write-Host "Recommended next steps:"
 Write-Host "    Reboot the PC"
 Write-Host "    Run Windows Update manually until fully current"
 Write-Host "    Review Microsoft Store updates"
-Write-Host "    Test SSH and RDP"
+Write-Host "    Test SSH or RDP only when selected"
 Write-Host ""
 Write-Host "Useful checks:"
 Write-Host "    Get-Service sshd,TermService"

@@ -1,6 +1,9 @@
-#requires -RunAsAdministrator
-#requires -Version 5.1
 <#
+.SYNOPSIS
+Safe first-pass Outlook, Teams, and Microsoft 365 desktop repair
+.EXAMPLE
+.\scripts\blue-ridge-outlook-teams-soft-reset.ps1 -WhatIf
+.DESCRIPTION
 Blue Ridge Outlook Teams Soft Reset
 
 Purpose:
@@ -33,6 +36,12 @@ Does not:
 - Delete Credential Manager entries by default
 #>
 
+#requires -RunAsAdministrator
+#requires -Version 5.1
+
+[CmdletBinding(SupportsShouldProcess)]
+param()
+if (!$PSCmdlet.ShouldProcess($env:COMPUTERNAME,'Run interactive soft-reset workflow')) { return }
 $ErrorActionPreference = "Continue"
 
 $BRRoot = "C:\ProgramData\BlueRidge"
@@ -134,37 +143,29 @@ function Select-TargetProfile {
 }
 
 function Stop-AppProcesses {
-    Write-BRLog "Closing Outlook, Teams, Office apps, and related helper processes."
-
-    $processNames = @(
-        "OUTLOOK",
-        "olk",
-        "Teams",
-        "ms-teams",
-        "msteams",
-        "EXCEL",
-        "WINWORD",
-        "POWERPNT",
-        "ONENOTE",
-        "MSPUB",
-        "VISIO",
-        "MSACCESS",
-        "OfficeClickToRun"
-    )
-
-    foreach ($name in $processNames) {
-        try {
-            $procs = Get-Process -Name $name -ErrorAction SilentlyContinue
-
-            foreach ($proc in $procs) {
-                Write-BRLog "Stopping process: $($proc.ProcessName) PID $($proc.Id)"
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    param([string]$ProfilePath)
+    $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object { $_.LocalPath -eq $ProfilePath })
+    if ($profiles.Count -ne 1 -or !$profiles[0].SID) { throw 'Cannot verify profile owner' }
+    $names = 'OUTLOOK','olk','Teams','ms-teams','msteams'
+    foreach ($proc in Get-Process -Name $names -ErrorAction SilentlyContinue) {
+        $instance = Get-CimInstance Win32_Process -Filter "ProcessId=$($proc.Id)" -ErrorAction Stop
+        if (!$instance) { continue }
+        $owner = Invoke-CimMethod -InputObject $instance -MethodName GetOwnerSid -ErrorAction Stop
+        if ($owner.ReturnValue -ne 0 -or !$owner.Sid) { throw 'Cannot verify application owner' }
+        if ($owner.Sid -ne $profiles[0].SID) { continue }
+        if ($proc.SessionId -ne (Get-Process -Id $PID).SessionId) {
+            throw 'Close Outlook and Teams in the selected user session before continuing'
+        }
+        if ($proc.HasExited) { continue }
+        [void]$proc.CloseMainWindow()
+        if (!$proc.WaitForExit(10000)) {
+            if ((Read-Host "Unsaved work may be lost. Type FORCE to terminate $($proc.ProcessName) PID $($proc.Id)") -cne 'FORCE') {
+                throw 'Application still running. Cache cleanup cancelled'
             }
-        } catch {
-            Write-BRLog "Could not stop process $name : $($_.Exception.Message)"
+            if (!$proc.HasExited) { Stop-Process -InputObject $proc -Force -ErrorAction Stop }
+            if (!$proc.WaitForExit(5000)) { throw 'Application still running' }
         }
     }
-
     Start-Sleep -Seconds 3
 }
 
@@ -179,16 +180,12 @@ function Clear-FolderContents {
         return
     }
 
-    Write-BRLog "Clearing $Label : $Path"
-
-    try {
-        Get-ChildItem -Path $Path -Force -ErrorAction SilentlyContinue |
-            Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
-
-        Write-BRLog "Cleared $Label"
-    } catch {
-        Write-BRLog "Could not fully clear $Label : $($_.Exception.Message)"
-    }
+    $folder = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing to move a linked cache' }
+    $dest = "$Path.BlueRidge-$([guid]::NewGuid())"
+    Write-BRLog "Cache recovery path for $Path is $dest"
+    Rename-Item -LiteralPath $Path -NewName (Split-Path $dest -Leaf) -ErrorAction Stop
+    if (!(Test-Path -LiteralPath $dest)) { throw 'Cache backup missing' }
 }
 
 function Move-FolderToBackup {
@@ -207,10 +204,11 @@ function Move-FolderToBackup {
         $safeLabel = $Label -replace '[^a-zA-Z0-9_\-]', '_'
         $dest = Join-Path $BackupRoot "$timestamp-$safeLabel"
 
-        Move-Item -Path $Path -Destination $dest -Force -ErrorAction Stop
+        Move-Item -LiteralPath $Path -Destination $dest -ErrorAction Stop
         Write-BRLog "Moved $Label to backup: $dest"
     } catch {
         Write-BRLog "Could not move $Label to backup: $($_.Exception.Message)"
+        throw
     }
 }
 
@@ -282,11 +280,10 @@ function Clear-OutlookSafeCaches {
 
     $outlookRoamCache = Join-Path $local "Microsoft\Outlook\RoamCache"
     $outlookTemp = Join-Path $local "Microsoft\Windows\INetCache\Content.Outlook"
-    $officeFileCache = Join-Path $local "Microsoft\Office\16.0\OfficeFileCache"
 
     Clear-FolderContents -Path $outlookRoamCache -Label "Outlook RoamCache"
     Clear-FolderContents -Path $outlookTemp -Label "Outlook temp attachment cache"
-    Clear-FolderContents -Path $officeFileCache -Label "Office file cache"
+    Write-BRLog "Preserving shared Office file cache and pending uploads."
 
     # This intentionally does NOT delete:
     # AppData\Local\Microsoft\Outlook\*.ost
@@ -297,11 +294,11 @@ function Clear-OutlookSafeCaches {
 function Find-OutlookExe {
     $paths = @(
         "$env:ProgramFiles\Microsoft Office\root\Office16\OUTLOOK.EXE",
-        "$env:ProgramFiles(x86)\Microsoft Office\root\Office16\OUTLOOK.EXE",
+        "${env:ProgramFiles(x86)}\Microsoft Office\root\Office16\OUTLOOK.EXE",
         "$env:ProgramFiles\Microsoft Office\Office16\OUTLOOK.EXE",
-        "$env:ProgramFiles(x86)\Microsoft Office\Office16\OUTLOOK.EXE",
+        "${env:ProgramFiles(x86)}\Microsoft Office\Office16\OUTLOOK.EXE",
         "$env:ProgramFiles\Microsoft Office\Office15\OUTLOOK.EXE",
-        "$env:ProgramFiles(x86)\Microsoft Office\Office15\OUTLOOK.EXE"
+        "${env:ProgramFiles(x86)}\Microsoft Office\Office15\OUTLOOK.EXE"
     )
 
     foreach ($path in $paths) {
@@ -329,11 +326,11 @@ function Find-OutlookExe {
 function Find-ExcelExe {
     $paths = @(
         "$env:ProgramFiles\Microsoft Office\root\Office16\EXCEL.EXE",
-        "$env:ProgramFiles(x86)\Microsoft Office\root\Office16\EXCEL.EXE",
+        "${env:ProgramFiles(x86)}\Microsoft Office\root\Office16\EXCEL.EXE",
         "$env:ProgramFiles\Microsoft Office\Office16\EXCEL.EXE",
-        "$env:ProgramFiles(x86)\Microsoft Office\Office16\EXCEL.EXE",
+        "${env:ProgramFiles(x86)}\Microsoft Office\Office16\EXCEL.EXE",
         "$env:ProgramFiles\Microsoft Office\Office15\EXCEL.EXE",
-        "$env:ProgramFiles(x86)\Microsoft Office\Office15\EXCEL.EXE"
+        "${env:ProgramFiles(x86)}\Microsoft Office\Office15\EXCEL.EXE"
     )
 
     foreach ($path in $paths) {
@@ -361,7 +358,7 @@ function Find-ExcelExe {
 function Find-OfficeC2RClient {
     $paths = @(
         "$env:ProgramFiles\Common Files\Microsoft Shared\ClickToRun\OfficeC2RClient.exe",
-        "$env:ProgramFiles(x86)\Common Files\Microsoft Shared\ClickToRun\OfficeC2RClient.exe"
+        "${env:ProgramFiles(x86)}\Common Files\Microsoft Shared\ClickToRun\OfficeC2RClient.exe"
     )
 
     foreach ($path in $paths) {
@@ -436,7 +433,7 @@ function Optional-LaunchExcelToWakeOffice {
 
         if ($proc -and -not $proc.HasExited) {
             Write-BRLog "Closing Excel after wake-up attempt."
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            [void]$proc.CloseMainWindow()
         }
 
         Write-BRLog "Excel wake-up attempt completed."
@@ -609,7 +606,7 @@ Write-Host "    $($targetProfile.Name)"
 Write-Host "    $UserProfile"
 Write-Host ""
 
-$confirm = Read-Host "Type SOFTRESET to close Outlook/Teams/Office apps and clear safe caches"
+$confirm = Read-Host "Type SOFTRESET to close selected user Outlook/Teams apps and clear safe caches"
 
 if ($confirm -ne "SOFTRESET") {
     Write-BRLog "Admin did not confirm soft reset."
@@ -617,7 +614,7 @@ if ($confirm -ne "SOFTRESET") {
     exit 0
 }
 
-Stop-AppProcesses
+Stop-AppProcesses -ProfilePath $UserProfile
 
 Clear-ClassicTeamsCache -UserProfile $UserProfile
 Clear-NewTeamsCache -UserProfile $UserProfile

@@ -132,7 +132,7 @@ During the run:
 
 After running:
 
-- Confirm the `Blue-Ridge` account was created with the strong password supplied during the run.
+- Verify local administrator membership only if -CreateSupportAccount was requested.
 - Confirm RDP or SSH only if those features were intended.
 - Review the logs.
 - Reboot if recommended.
@@ -471,3 +471,69 @@ After any script:
 ## Public use note
 
 This runbook is intended for administrators. Review code before running it and test in a non-critical environment when changing behavior.
+
+## Maintenance safeguards
+
+### Before the first run
+
+Use Windows PowerShell 5.1 on an isolated test machine with a verified recovery
+point. Save open work and verify independent console access. Review switches
+with Get-Help. A preview can stop before later interactive selections. Keep
+reports and backups containing private device and user data in restricted storage.
+
+### Workstation and network settings
+
+- Standard maintenance installs its recurring runner and starts maintenance during setup.
+  Support account creation, RDP, SSH, power settings and Defender tuning require
+  their own switches. An existing disabled or non-administrator support account
+  requires separate review. Password expiration follows local policy.
+- Both baselines require management IP addresses or CIDRs with remote access.
+  Check effective firewall policy before and after. Independent allow rules,
+  including Windows and Group Policy rules, can still permit other sources.
+- Use the local console for disruptive changes. Session checks cover common SSH,
+  RDP and PowerShell remoting sessions. Screen-sharing software can look local.
+  Select one physical adapter by exact name for DHCP or adapter restart.
+- Verify the controller, domain, clock offset and DNS before trust repair.
+  A successful time status query alone cannot establish acceptable skew.
+  Use -NoReboot to skip restart prompts.
+
+~~~powershell
+.\scripts\baseline\blue-ridge-business-workstation-baseline.ps1 -EnableRdp -ManagementAddress 192.0.2.10 -WhatIf
+.\scripts\repair\blue-ridge-deep-network-repair.ps1 -ResetAdapters -AdapterName 'Ethernet' -WhatIf
+.\scripts\blue-ridge-network-fuzz-buster.ps1 -ReportOnly
+~~~
+
+### Updates and recovery
+
+- The monthly task defaults to the third Sunday at 02:00 local time with
+  RebootPolicy Never. Required follows pending restart signals. AfterInstall
+  also permits a restart after successful installation. NoReboot overrides both.
+  WindowStartHour schedules the task. WindowHours bounds the restart decision
+  (default two hours, wrapping at midnight). The window recurs daily for manual
+  runs. Interactive logons defer restart. No later restart is queued.
+- Inspect the Before-* archive in ProgramData\BlueRidge. Restore previous
+  script and matching task XML together after administrator review.
+- Windows Update reset records service-state.json and successful renames in
+  renamed.json. On failure inspect the transcript, original folders and
+  timestamped backups. Verify previously running services recovered before retry.
+  Preserve regenerated caches until both versions have been checked.
+- Startup restore keeps conflicting entries for review. Legacy registry backups
+  without type information use String. Check the original account and hive.
+- Outlook and Teams cache folders are renamed beside their original paths.
+  Close the apps, preserve regenerated data and check logged paths before
+  reversing a rename. Identity reset uses a separate backup. Print queue
+  deletion is irreversible. Confirm all jobs can be recreated.
+
+### Windows acceptance checks
+
+1. Use a disposable Windows client and separate isolated domain lab. Record
+   snapshot identifiers, service states and task definitions.
+2. Preview each repair. Compare services, files, firewall rules and tasks.
+3. Exercise registry round trips, file conflicts, held update folders, failed
+   service stops, two interactive users and an open Office document.
+4. Test allowed and disallowed management addresses, remote refusal and local
+   adapter recovery with independent console access.
+5. Run both generated tasks with no reboot first. Check session deferral,
+   window boundaries and failed updates. Restore snapshots between trials.
+6. Compare diagnostic bundles against known faults and missing features.
+   Verify role-specific Server reports without initiating repairs.

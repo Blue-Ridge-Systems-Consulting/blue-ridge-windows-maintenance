@@ -1,6 +1,9 @@
-#requires -RunAsAdministrator
-#requires -Version 5.1
 <#
+.SYNOPSIS
+Conservative DNS, NetBIOS, ARP, Winsock, TCP/IP, proxy, Kerberos, and credential cleanup
+.EXAMPLE
+.\scripts\blue-ridge-network-fuzz-buster.ps1 -WhatIf
+.DESCRIPTION
 Blue Ridge Network Fuzz Buster
 
 Purpose:
@@ -29,6 +32,15 @@ Does not:
 - Touch DPAPI keys
 #>
 
+#requires -RunAsAdministrator
+#requires -Version 5.1
+
+[CmdletBinding(SupportsShouldProcess)]
+param([string]$AdapterName,[switch]$ReportOnly)
+if (!$PSCmdlet.ShouldProcess('Local networking','Collect state and optionally repair network stack')) { return }
+if (!$ReportOnly -and ($env:SSH_CONNECTION -or $env:SESSIONNAME -like 'RDP-*' -or (Get-Variable PSSenderInfo -ValueOnly -ErrorAction SilentlyContinue))) {
+    throw 'Use -ReportOnly in remote sessions'
+}
 $ErrorActionPreference = "Continue"
 
 $BRRoot = "C:\ProgramData\BlueRidge"
@@ -70,15 +82,19 @@ function Invoke-BRCommand {
     Write-BRLog "Starting: $Label"
 
     try {
+        $ErrorActionPreference = "Stop"
+        $global:LASTEXITCODE = 0
         & $Command 2>&1 | ForEach-Object {
             if ($_ -ne $null -and $_.ToString().Trim() -ne "") {
                 Write-BRLog "    $($_.ToString())"
             }
         }
 
+        if ($global:LASTEXITCODE) { throw "Command returned $global:LASTEXITCODE" }
         Write-BRLog "Completed: $Label"
     } catch {
         Write-BRLog "Failed: $Label : $($_.Exception.Message)"
+        throw
     }
 }
 
@@ -156,15 +172,11 @@ function Optional-DhcpRenew {
     if ($choice -match '^(Y|y|Yes|YES|yes)$') {
         Write-BRLog "Admin chose DHCP release/renew."
 
-        Invoke-BRCommand -Label "ipconfig /release" -Command {
-            ipconfig.exe /release
-        }
-
-        Start-Sleep -Seconds 3
-
-        Invoke-BRCommand -Label "ipconfig /renew" -Command {
-            ipconfig.exe /renew
-        }
+        $nic = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object { $_.Name -eq $AdapterName -and $_.Status -eq 'Up' })
+        if ($nic.Count -ne 1 -or $AdapterName -match '[*?\[\]]') { throw 'Specify an active physical -AdapterName' }
+        if ((Get-NetIPInterface -InterfaceIndex $nic[0].ifIndex -AddressFamily IPv4 -ErrorAction Stop).Dhcp -ne 'Enabled') { throw 'DHCP disabled' }
+        try { Invoke-BRCommand -Label "Release" -Command { ipconfig.exe /release $AdapterName } }
+        finally { Invoke-BRCommand -Label "Renew" -Command { ipconfig.exe /renew $AdapterName } }
     } else {
         Write-BRLog "Admin skipped DHCP release/renew."
     }
@@ -359,6 +371,7 @@ Write-BRLog "=== Blue Ridge Network Fuzz Buster started ==="
 
 Show-NetworkSnapshot -Label "Network snapshot before cleanup"
 
+if ($ReportOnly) { return }
 Clear-NetworkCaches
 Reset-NetworkStack
 
