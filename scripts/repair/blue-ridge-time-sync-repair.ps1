@@ -37,10 +37,13 @@ try {
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "Before-state unavailable. w32tm failed ($LASTEXITCODE)"
     }
-    Get-Service W32Time | Export-Csv (Join-Path $d service.csv) -NoTypeInformation
-    if ($PSCmdlet.ShouldProcess('Windows Time service', 'Set Automatic and start')) {
-        Set-Service W32Time -StartupType Automatic
+    $timeService = Get-Service W32Time -ErrorAction Stop
+    $timeService | Select-Object Name,Status,StartType | Export-Csv (Join-Path $d service.csv) -NoTypeInformation
+    if ($timeService.Status -ne 'Running') {
+        if ($timeService.StartType -eq 'Disabled') { throw 'Windows Time is disabled. Review service policy first.' }
+        if (!$PSCmdlet.ShouldProcess('Windows Time service', 'Start without changing startup policy')) { return }
         Start-Service W32Time -ErrorAction Stop
+        $timeService.WaitForStatus('Running',[timespan]::FromSeconds(30))
     }
     if ($UseDomainHierarchy -and $PSCmdlet.ShouldProcess('Windows Time', 'Use domain hierarchy')) {
         w32tm /config /syncfromflags:domhier /update | Out-Null

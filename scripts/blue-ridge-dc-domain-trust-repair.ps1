@@ -313,21 +313,22 @@ $remoteScript = {
         return [PSCustomObject]$result
     }
 
-    try {
-        $before = Test-ComputerSecureChannel -Server $RepairDC -Verbose
-    } catch {
-        $before = $false
-        $result.BeforeTestError = $_.Exception.Message
+    $before = Test-ComputerSecureChannel -Server $RepairDC -Verbose -ErrorAction Stop
+    if ($before -isnot [bool]) { throw 'Secure channel status unavailable.' }
+    $result.BeforeHealthy = $before
+    $result.RepairAttempted = $false
+    $result.AfterHealthy = $before
+    if ($before) {
+        $result.Message = 'Secure channel already healthy. No repair performed.'
+        return [pscustomobject]$result
     }
 
-    $result.BeforeHealthy = $before
-
-    try {
-        $result.RepairReturned = Test-ComputerSecureChannel -Repair -Server $RepairDC -Credential $RepairCredential -Verbose -ErrorAction Stop
-        $result.RepairAttempted = $true
-    } catch {
-        $result.RepairAttempted = $false
-        $result.RepairError = $_.Exception.Message
+    $result.RepairAttempted = $true
+    $repaired = Test-ComputerSecureChannel -Repair -Server $RepairDC -Credential $RepairCredential -Verbose -ErrorAction Stop
+    $result.RepairReturned = $repaired
+    if ($repaired -isnot [bool] -or !$repaired) {
+        $result.Message = 'Repair failed. Netlogon was left unchanged.'
+        return [pscustomobject]$result
     }
 
     Start-Sleep -Seconds 3
@@ -403,6 +404,10 @@ Write-Host "============================================================"
 
 Write-BRLog "Repair result: $($repairResult | Out-String)"
 
+if ($repairResult.BeforeHealthy -and !$repairResult.RepairAttempted) {
+    Write-BRLog 'Secure channel already healthy. Skipping restart prompt.'
+    return
+}
 if ($repairResult.AfterHealthy -eq $true) {
     Write-Host ""
     Write-Host "Trust appears healthy after repair."

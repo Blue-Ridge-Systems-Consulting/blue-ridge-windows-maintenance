@@ -390,38 +390,46 @@ if ($previous.Count) {
 }
 if (Test-Path -LiteralPath $UpdateScript) { Copy-Item -LiteralPath $UpdateScript -Destination $archive -ErrorAction Stop }
 Write-BRLog "Previous task and runner, if present: $archive"
-Set-Content -Path $UpdateScript -Value $UpdateScriptContent -Encoding UTF8 -ErrorAction Stop
-
-Write-BRLog "Wrote update enforcer script to: $UpdateScript"
-
-# ------------------------------------------------------------
-# Create scheduled task for 3rd Sunday at the selected start hour
-# Using schtasks because it cleanly supports THIRD SUN monthly syntax
-# ------------------------------------------------------------
-
-Write-BRLog "Creating or updating scheduled task for the 3rd Sunday of every month at the selected start hour."
-
-$TaskCommand = "PowerShell.exe -NoProfile -ExecutionPolicy Bypass -File `"$UpdateScript`""
-
-schtasks.exe `
-    /Create `
-    /TN $TaskName `
-    /TR $TaskCommand `
-    /SC MONTHLY `
-    /MO THIRD `
-    /D SUN `
-    /ST ("{0:00}:00" -f $WindowStartHour) `
-    /RU SYSTEM `
-    /RL HIGHEST `
-    /F | Out-Null
-
-if ($LASTEXITCODE -eq 0) {
-    Write-BRLog "Scheduled task created or updated successfully: $TaskName"
-} else {
-    Write-BRLog "Scheduled task creation failed. schtasks exit code: $LASTEXITCODE"
-    Write-Host "The update script was written, but the scheduled task was not installed."
-    exit 1
+function Install-UpdateRunner {
+    param([string]$Path, [string]$Content, [scriptblock]$Register)
+    $ErrorActionPreference = 'Stop'
+    $temporary = "$Path.$([guid]::NewGuid()).new"
+    $rollback = "$temporary.previous"
+    $existing = [IO.File]::Exists($Path)
+    try {
+        [IO.File]::WriteAllText($temporary, $Content, [Text.Encoding]::UTF8)
+        if ($existing) { [IO.File]::Replace($temporary, $Path, $rollback) }
+        else { [IO.File]::Move($temporary, $Path) }
+        try {
+            & $Register
+        } catch {
+            if ($existing) { [IO.File]::Replace($rollback, $Path, $temporary) }
+            else { [IO.File]::Delete($Path) }
+            throw
+        }
+        if ($existing) { [IO.File]::Delete($rollback) }
+    } finally {
+        if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+    }
 }
+
+Install-UpdateRunner -Path $UpdateScript -Content $UpdateScriptContent -Register {
+    $TaskCommand = "PowerShell.exe -NoProfile -ExecutionPolicy Bypass -File `"$UpdateScript`""
+
+    schtasks.exe `
+        /Create `
+        /TN $TaskName `
+        /TR $TaskCommand `
+        /SC MONTHLY `
+        /MO THIRD `
+        /D SUN `
+        /ST ("{0:00}:00" -f $WindowStartHour) `
+        /RU SYSTEM `
+        /RL HIGHEST `
+        /F | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Scheduled task registration failed ($LASTEXITCODE)" }
+}
+Write-BRLog "Scheduled task and runner installed: $TaskName"
 
 Write-BRLog "=== Blue Ridge Windows Update Enforcer installer completed ==="
 
