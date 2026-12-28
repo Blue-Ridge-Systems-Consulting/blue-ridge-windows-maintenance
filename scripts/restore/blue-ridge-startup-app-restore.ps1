@@ -63,26 +63,30 @@ function Get-RegistryBackups {
 
 function Get-FolderBackups {
     if (-not (Test-Path $disabledFolder)) { return @() }
+    $seen = @{}
     if (Test-Path $disabledFolderCsv) {
         foreach ($item in Import-Csv $disabledFolderCsv) {
-            if (Test-Path $item.BackupPath) {
+            if (Test-Path -LiteralPath $item.BackupPath -PathType Leaf) {
+                $fullPath = (Get-Item -LiteralPath $item.BackupPath).FullName
+                if ($seen.ContainsKey($fullPath)) { continue }
+                $seen[$fullPath] = $true
                 [pscustomobject]@{
                     Type='Startup Folder'; DisplayName=$item.Name; BackupPath=$item.BackupPath
                     OriginalPath=$item.OriginalPath; OriginalName=$item.Name; OriginalCommand=$null
                 }
             }
         }
-        return
     }
 
     # Compatibility fallback for backups created before metadata tracking existed.
     $review = if (Test-Path $reviewCsv) { @(Import-Csv $reviewCsv) } else { @() }
     foreach ($file in Get-ChildItem $disabledFolder -File -ErrorAction SilentlyContinue) {
+        if ($seen.ContainsKey($file.FullName)) { continue }
         $originalName = $file.Name -replace '^\d{8}-\d{6}-',''
-        $match = $review | Where-Object { $_.Source -eq 'Startup Folder' -and $_.Name -eq $originalName } | Select-Object -First 1
+        $matchesForFile = @($review | Where-Object { $_.Source -eq 'Startup Folder' -and $_.Name -eq $originalName })
         [pscustomobject]@{
             Type='Startup Folder'; DisplayName=$originalName; BackupPath=$file.FullName
-            OriginalPath=if($match){$match.Path}else{$null}; OriginalName=$originalName; OriginalCommand=$null
+            OriginalPath=if($matchesForFile.Count -eq 1){$matchesForFile[0].Path}else{$null}; OriginalName=$originalName; OriginalCommand=$null
         }
     }
 }

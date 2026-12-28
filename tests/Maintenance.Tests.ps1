@@ -198,3 +198,114 @@ Describe 'Diagnostic summaries' {
         (Get-Content "$TestDrive/result.json" -Raw | ConvertFrom-Json).Warnings | Should -Be 1
     }
 }
+
+Describe 'Domain trust stop conditions' {
+    BeforeAll {
+        . (Get-Definition (Read-Tool 'host-domain-trust-repair') Repair-SecureChannel)
+        $ast = [scriptblock]::Create((Read-Tool 'dc-domain-trust-repair')).Ast
+        $assignment = $ast.Find({
+            param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$remoteScript'
+        },$true)
+        $remote = [scriptblock]::Create($assignment.Right.Expression.ScriptBlock.EndBlock.Extent.Text)
+        function Get-CimInstance { param($ClassName) @{DomainRole=1;Domain='example.test';PartOfDomain=$true} }
+        function Resolve-DnsName { param($Name,$ErrorAction) }
+        function w32tm { Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0 }
+        function Restart-Service { throw 'Unexpected Netlogon restart' }
+        function klist.exe { throw 'Unexpected purge' }
+        function gpupdate.exe { throw 'Unexpected update' }
+        function Test-ComputerSecureChannel {
+            param($Server,[switch]$Repair,$Credential,[switch]$Verbose,$ErrorAction)
+            if ($Repair) { $attempts.Add('repair'); return $outcome }
+            if ($unknown) { throw 'status unavailable' }
+            return $healthy
+        }
+    }
+    BeforeEach {
+        $attempts = [Collections.Generic.List[string]]::new()
+        $healthy = $false
+        $unknown = $false
+        $outcome = $false
+        Mock Start-Sleep {}
+        Mock Restart-Service {}
+    }
+    It 'never appends success to a false host result' {
+        { Repair-SecureChannel } | Should -Throw '*repair failed*'
+        $outcome = $true
+        $result = Repair-SecureChannel -DomainController dc
+        $result | Should -BeOfType bool
+        $result | Should -BeTrue
+    }
+    It 'leaves a healthy remote channel alone' {
+        $healthy = $true
+        $result = & $remote dc $null example.test
+        $result.AfterHealthy | Should -BeTrue
+        $attempts.Count | Should -Be 0
+        Should -Invoke Restart-Service -Times 0
+    }
+    It 'fails closed when the remote test cannot run' {
+        $unknown = $true
+        { & $remote dc $null example.test } | Should -Throw '*status unavailable*'
+        $attempts.Count | Should -Be 0
+        Should -Invoke Restart-Service -Times 0
+    }
+    It 'does not restart Netlogon on failed remote repair' {
+        $result = & $remote dc $null example.test
+        $result.AfterHealthy | Should -BeFalse
+        $attempts.Count | Should -Be 1
+        Should -Invoke Restart-Service -Times 0
+    }
+}
+
+Describe 'Installation recovery and policy preservation' {
+    BeforeAll {
+        . (Get-Definition (Read-Tool 'windows-update-enforcer-install') Install-UpdateRunner)
+        . (Get-Definition (Read-Tool 'startup-app-restore') Get-FolderBackups)
+    }
+    It 'restores exact runner bytes when registration fails' {
+        $path = Join-Path $TestDrive 'existing.ps1'
+        [IO.File]::WriteAllBytes($path,[byte[]](1,2,3,4))
+        { Install-UpdateRunner $path 'new' { throw 'registration failed' } } | Should -Throw '*registration failed*'
+        [IO.File]::ReadAllBytes($path) -join ',' | Should -Be '1,2,3,4'
+        @(Get-ChildItem "$path.*").Count | Should -Be 0
+    }
+    It 'leaves no orphan runner after failed first registration' {
+        $path = Join-Path $TestDrive 'absent.ps1'
+        { Install-UpdateRunner $path 'new' { throw 'registration failed' } } | Should -Throw '*registration failed*'
+        Test-Path $path | Should -BeFalse
+    }
+    It 'keeps the new runner on success' {
+        $path = Join-Path $TestDrive 'success.ps1'
+        Set-Content $path old
+        Install-UpdateRunner $path 'new' {}
+        [IO.File]::ReadAllText($path) | Should -Be 'new'
+        @(Get-ChildItem "$path.*").Count | Should -Be 0
+    }
+    It 'uses immediate non-forced requests only after opt-in' {
+        foreach ($tool in 'host-domain-trust-repair','network-fuzz-buster') {
+            $source = Read-Tool $tool
+            $source | Should -Match '\$reboot -eq "REBOOT"'
+            $source | Should -Match '(?m)^\s*shutdown\.exe /r /t 0\s*$'
+            $source | Should -Not -Match 'shutdown\.exe .*?/(f|t [1-9])'
+        }
+    }
+    It 'leaves update and time startup configuration alone' {
+        (Read-Tool 'business-workstation-baseline') | Should -Not -Match 'Set-Service.*(bits|wuauserv)'
+        (Read-Tool 'time-sync-repair') | Should -Not -Match 'Set-Service'
+    }
+    It 'combines legacy and current backups once without guessing a conflicting path' {
+        $disabledFolder = (New-Item -ItemType Directory (Join-Path $TestDrive 'items')).FullName
+        $disabledFolderCsv = Join-Path $TestDrive 'current.csv'
+        $reviewCsv = Join-Path $TestDrive 'review.csv'
+        $current = Join-Path $disabledFolder 'current.lnk'
+        Set-Content $current new
+        Set-Content (Join-Path $disabledFolder '20260101-010101-old.lnk') old
+        $record = [pscustomobject]@{Name='current.lnk';BackupPath=$current;OriginalPath='current'}
+        @($record,$record) | Export-Csv $disabledFolderCsv -NoTypeInformation
+        'one','two' | ForEach-Object { [pscustomobject]@{Name='old.lnk';Source='Startup Folder';Path=$_} } | Export-Csv $reviewCsv -NoTypeInformation
+        $items = @(Get-FolderBackups)
+        $items.Count | Should -Be 2
+        ($items | Where-Object OriginalName -eq 'old.lnk').OriginalPath | Should -BeNullOrEmpty
+        ($items | Where-Object OriginalName -eq 'current.lnk').OriginalPath | Should -Be 'current'
+    }
+}

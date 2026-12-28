@@ -503,6 +503,17 @@ reports and backups containing private device and user data in restricted storag
 .\scripts\blue-ridge-network-fuzz-buster.ps1 -ReportOnly
 ~~~
 
+### Trust, restart and service behavior
+
+- Both trust tools stop if status is unknown or the channel is healthy.
+  A failed repair stops before Netlogon restart. Investigate the failure first.
+- Save all work before typing REBOOT in host trust repair or Network Fuzz Buster.
+  Confirmation requests an immediate restart without forced app closure.
+  Use -NoReboot to skip this prompt.
+- The business baseline leaves BITS and Windows Update startup settings unchanged.
+  Time sync can start a stopped service but preserves its startup mode and stops
+  if Windows Time is disabled.
+
 ### Updates and recovery
 
 - The monthly task defaults to the third Sunday at 02:00 local time with
@@ -511,12 +522,17 @@ reports and backups containing private device and user data in restricted storag
   WindowStartHour schedules the task. WindowHours bounds the restart decision
   (default two hours, wrapping at midnight). The window recurs daily for manual
   runs. Interactive logons defer restart. No later restart is queued.
+- If monthly task registration fails, the installer restores the previous
+  runner or removes the new file on first install. Verify task state before
+  retrying, especially after interruption or a rollback error.
 - Inspect the Before-* archive in ProgramData\BlueRidge. Restore previous
   script and matching task XML together after administrator review.
 - Windows Update reset records service-state.json and successful renames in
   renamed.json. On failure inspect the transcript, original folders and
   timestamped backups. Verify previously running services recovered before retry.
   Preserve regenerated caches until both versions have been checked.
+- Startup restore lists both tracked and legacy files. Legacy files without
+  exactly one matching destination require manual review.
 - Startup restore keeps conflicting entries for review. Legacy registry backups
   without type information use String. Check the original account and hive.
 - Outlook and Teams cache folders are renamed beside their original paths.

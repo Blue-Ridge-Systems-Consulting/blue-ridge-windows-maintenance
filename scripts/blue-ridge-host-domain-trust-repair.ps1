@@ -131,36 +131,20 @@ function Show-DomainInfo {
 function Test-SecureChannelSafe {
     param([string]$DomainController = $null)
 
-    try {
-        if ([string]::IsNullOrWhiteSpace($DomainController)) {
-            return Test-ComputerSecureChannel -Verbose
-        } else {
-            return Test-ComputerSecureChannel -Server $DomainController -Verbose
-        }
-    } catch {
-        Write-BRLog "Secure channel test failed to run: $($_.Exception.Message)"
-        return $false
-    }
+    $options = @{ ErrorAction = 'Stop'; Verbose = $true }
+    if ($DomainController) { $options.Server = $DomainController }
+    $healthy = Test-ComputerSecureChannel @options
+    if ($healthy -isnot [bool]) { throw 'Secure channel status unavailable.' }
+    return $healthy
 }
 
 function Repair-SecureChannel {
-    param(
-        [pscredential]$Credential,
-        [string]$DomainController = $null
-    )
-
-    try {
-        if ([string]::IsNullOrWhiteSpace($DomainController)) {
-            Test-ComputerSecureChannel -Repair -Credential $Credential -Verbose
-        } else {
-            Test-ComputerSecureChannel -Repair -Credential $Credential -Server $DomainController -Verbose
-        }
-
-        return $true
-    } catch {
-        Write-BRLog "Secure channel repair failed: $($_.Exception.Message)"
-        return $false
-    }
+    param([pscredential]$Credential, [string]$DomainController)
+    $options = @{ ErrorAction = 'Stop'; Verbose = $true }
+    if ($DomainController) { $options.Server = $DomainController }
+    $repaired = Test-ComputerSecureChannel -Repair -Credential $Credential @options
+    if ($repaired -isnot [bool] -or !$repaired) { throw 'Domain trust repair failed. Netlogon was left unchanged.' }
+    return $repaired
 }
 
 Write-BRLog "=== Blue Ridge Host Domain Trust Repair started ==="
@@ -208,21 +192,11 @@ if ($LASTEXITCODE) { throw 'Check time synchronization before attempting trust r
 $beforeHealthy = Test-SecureChannelSafe -DomainController $dcChoice
 Write-BRLog "Secure channel healthy before repair: $beforeHealthy"
 
-if ($beforeHealthy -eq $true) {
-    Write-Host ""
-    Write-Host "Secure channel already appears healthy."
-    Write-Host ""
-
-    $continue = Read-Host "Run repair anyway? Type REPAIR to continue"
-
-    if ($continue -ne "REPAIR") {
-        Write-BRLog "Secure channel healthy and admin skipped repair."
-        Write-Host "No repair performed."
-        exit 0
-    }
+if ($beforeHealthy) {
+    Write-BRLog 'Secure channel already healthy. No repair performed.'
+    return
 }
 
-Write-Host ""
 Write-Host "Enter the domain repair username."
 Write-Host "Use one of these formats:"
 Write-Host "    DOMAIN\username"
@@ -326,11 +300,12 @@ Write-Host "============================================================"
 
 if ($afterHealthy -eq $true) {
     Write-Host ""
-    $reboot = if (!$NoReboot) { Read-Host "Trust appears healthy. Reboot now to finish cleanup? Type REBOOT to restart" }
+    $reboot = if (!$NoReboot) { Read-Host "Trust appears healthy. Reboot now to finish cleanup? Save all work. Type REBOOT to request an immediate restart" }
 
     if ($reboot -eq "REBOOT") {
         Write-BRLog "Admin chose reboot after successful trust repair."
-        shutdown.exe /r /t 30 /c "Blue Ridge Host Domain Trust Repair completed. Rebooting to finish domain trust cleanup."
+        shutdown.exe /r /t 0
+        if ($LASTEXITCODE) { throw "Restart request failed ($LASTEXITCODE)" }
     } else {
         Write-BRLog "Admin skipped reboot after successful trust repair."
         Write-Host "Reboot skipped. A reboot is still recommended."

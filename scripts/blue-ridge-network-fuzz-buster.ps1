@@ -36,7 +36,7 @@ Does not:
 #requires -Version 5.1
 
 [CmdletBinding(SupportsShouldProcess)]
-param([string]$AdapterName,[switch]$ReportOnly)
+param([string]$AdapterName,[switch]$ReportOnly,[switch]$NoReboot)
 if (!$PSCmdlet.ShouldProcess('Local networking','Collect state and optionally repair network stack')) { return }
 if (!$ReportOnly -and ($env:SSH_CONNECTION -or $env:SESSIONNAME -like 'RDP-*' -or (Get-Variable PSSenderInfo -ValueOnly -ErrorAction SilentlyContinue))) {
     throw 'Use -ReportOnly in remote sessions'
@@ -419,11 +419,13 @@ Write-Host "TCP/IP reset log:"
 Write-Host "    $TcpIpResetLog"
 Write-Host "============================================================"
 
-$reboot = Read-Host "Reboot now to finish the network reset? Type REBOOT to restart"
+if ($NoReboot) { return }
+$reboot = Read-Host "Reboot now to finish the network reset? Save all work. Type REBOOT to request an immediate restart"
 
 if ($reboot -eq "REBOOT") {
     Write-BRLog "Admin chose reboot."
-    shutdown.exe /r /t 30 /c "Blue Ridge Network Fuzz Buster completed. Rebooting to finish TCP/IP and Winsock reset."
+    shutdown.exe /r /t 0
+    if ($LASTEXITCODE) { throw "Restart request failed ($LASTEXITCODE)" }
 } else {
     Write-BRLog "Admin skipped reboot."
     Write-Host "Reboot skipped. Please reboot later to finish the TCP/IP and Winsock reset."

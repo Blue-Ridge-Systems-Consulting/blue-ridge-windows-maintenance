@@ -84,11 +84,6 @@ try {
             Write-Warning $_
         }
     }
-    if ($PSCmdlet.ShouldProcess('Windows Update services', 'Set startup type to Manual')) {
-        Set-Service wuauserv -StartupType Manual
-        Set-Service bits -StartupType Manual
-        Ok 'Windows Update services preserved.'
-    }
     if ((Get-Command Set-MpPreference -ErrorAction SilentlyContinue) -and $PSCmdlet.ShouldProcess('Microsoft Defender', 'Set scan CPU cap to 20%')) {
         Set-MpPreference -ScanAvgCPULoadFactor 20
         Ok 'Defender scan CPU cap set to 20%.'
